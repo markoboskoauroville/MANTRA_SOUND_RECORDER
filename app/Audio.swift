@@ -657,8 +657,9 @@ final class Recorder: ObservableObject {
         defer { applyMonitor() }
         if inUID.hasPrefix("app:") { guard live else { return }; startApp(); return }
         if live { applyRate() }
+        // v21: a device the menu hides (BlackHole, chosen by the door's record.input) is found among all devices too
         guard live, !inUID.hasPrefix("app:"), Permissions.allowed("Microphone"),
-              let dev = inputs.first(where: { $0.uid == inUID }) else { return }
+              let dev = (inputs + Devices.all().filter { $0.inputs > 0 }).first(where: { $0.uid == inUID }) else { return }
         inDev = dev.id
         inRate = Devices.rate(dev.id)
         var ip: AudioDeviceIOProcID?

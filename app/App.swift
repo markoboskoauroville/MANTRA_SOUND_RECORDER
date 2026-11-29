@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 20
+let VERSION = 21
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {

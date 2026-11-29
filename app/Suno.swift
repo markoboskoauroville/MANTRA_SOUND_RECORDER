@@ -253,7 +253,7 @@ extension SunoSession {
         var waited = 0.0
         while !(DispatchQueue.main.sync { r.canRecord }) && waited < 10 { Thread.sleep(forTimeInterval: 0.2); waited += 0.2 }
         guard DispatchQueue.main.sync(execute: { r.canRecord }) else {
-            failure = "the input \(device) did not open (Microphone permission?)"
+            failure = "the input \(device) did not open in 10 s (Microphone permission, or the device is busy)"
             DispatchQueue.main.sync { if !before.isEmpty { r.chooseInput(before) } }
             return nil
         }
