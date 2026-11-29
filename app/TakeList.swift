@@ -273,15 +273,21 @@ struct TakeRow: View {
                     Picker("", selection: Binding(get: { t.id }, set: { id in if let x = group.takes.first(where: { $0.id == id }) { r.choose(x); r.focus = group.key } })) {
                         ForEach(group.takes, id: \.id) { x in Text(label(x)).tag(x.id) }
                     }
-                    .labelsHidden().pickerStyle(.menu).frame(width: 230)
+                    .labelsHidden().pickerStyle(.menu).frame(minWidth: 185, maxWidth: 230)
                     .accessibilityLabel("Takes of \(name)").accessibilityIdentifier("group-\(name)")
-                    Text("\(group.takes.count) take\(group.takes.count == 1 ? "" : "s")").font(.system(size: 11)).foregroundStyle(Ink.dim).lineLimit(1)
+                    Text("×\(group.takes.count)").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim).fixedSize()
+                        .accessibilityLabel("\(group.takes.count) takes").help("\(group.takes.count) take\(group.takes.count == 1 ? "" : "s") · ←→")
                 } else {
                     Text("\(t.id)").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(on ? Ink.green : Ink.text)
                 }
                 if on && !t.collapsed { Image(systemName: "play.fill").font(.system(size: 9)).foregroundStyle(Ink.green) }
-                Spacer()
-                Text("\(clock(t.position)) / \(clock(t.seconds))").font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.dim)
+                Spacer(minLength: 0)
+                ViewThatFits(in: .horizontal) {                       // v30: a narrow window shows the length only, never a cut text
+                    Text("\(clock(t.position)) / \(clock(t.seconds))").fixedSize()
+                    Text(clock(t.seconds)).fixedSize()
+                    Color.clear.frame(width: 0, height: 0)
+                }
+                .font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.dim)
                 if t.collapsed { SaveKey(r: r, t: t) }
                 LineKey(icon: "xmark", label: group.takes.count > 1 ? "Remove the chosen take only (take \(t.takeNo ?? t.id) of \(group.name ?? ""))" : "Remove take \(t.id)",
                         id: "remove\(t.id)") { r.remove(t) }
