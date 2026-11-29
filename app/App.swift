@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 19
+let VERSION = 20
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {
@@ -111,7 +111,7 @@ struct ContentHeight: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// ON / OFF, the name, PERMISSIONS while one is missing, ✕ (MANTRA_MANIFEST swift-apps.md)
+/// the name, TOP, PERMISSIONS while one is missing, ✕ quits (v20; MANTRA_MANIFEST swift-apps.md, no-on-off-button.md)
 struct TopRow: View {
     let missing: [String]
     // v2 (Marko, 31.10.2026: "add a toggle button always on top in the main user interface"): green = above every window
@@ -122,10 +122,7 @@ struct TopRow: View {
                 .font(.system(size: 15)).foregroundStyle(Ink.text)
             HStack(spacing: 10) {
                 Spacer().frame(width: 64)                   // the traffic lights
-                Text("ON").foregroundStyle(Ink.green)
-                Text("OFF").foregroundStyle(Ink.grey)
-                    .contentShape(Rectangle()).onTapGesture { NSApp.terminate(nil) }
-                    .axButton("Off", id: "off") { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                // v20 (no-on-off-button.md, Marko 16.11.2026): no ON / OFF any more; the ✕ (and the window's red light) quits
                 Spacer()
                 // v3: "Just put top" (Marko, 31.10.2026)
                 Text("TOP").foregroundStyle(onTop ? Ink.green : Ink.grey)
@@ -141,8 +138,9 @@ struct TopRow: View {
                 }
                 Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.grey)
                     .frame(width: 28, height: 28).contentShape(Rectangle())
-                    .onTapGesture { NSApp.keyWindow?.performClose(nil) }
-                    .axButton("Close window", id: "close") { (NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible })?.performClose(nil) }
+                    .onTapGesture { NSApp.terminate(nil) }
+                    .axButton("Quit", id: "close") { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                    .help("Quit Sound Recorder (Mantra): the takes in memory are gone, as always")
             }
             .font(.system(size: 12, weight: .bold, design: .monospaced))
         }
@@ -677,7 +675,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
             }
         }
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }   // v20: the window X quits
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows flag: Bool) -> Bool { true }
     func applicationWillTerminate(_ n: Notification) { Updater.shared.installOnQuit(); REC.forget() }
 }

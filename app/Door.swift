@@ -4,6 +4,8 @@
 // from browser or whatever is happening"). Functions: record.app, record.suno, record.status, record.stop, permissions.
 // v13 (10.11.2026, task 99): the Chrome channel. The extension Chrome Suno Controller (repo CHROME_SUNO_CONTROLLER) polls
 // chrome.poll once a second; sunoctl / Claude put commands in with chrome.send and read them back with chrome.result.
+// v20 (29.11.2026, Teleprompter (Mantra) rig): record.input (an input device by name), hold_voice, and record.app of a
+// process-tap app (Blue Cat's PatchWork) no longer asks for Screen Recording.
 import Foundation
 import Network
 import AppKit
@@ -34,8 +36,9 @@ final class Door {
         let dir = NSHomeDirectory() + "/.config/star-fns"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let reg: [String: Any] = ["app": "Sound Recorder (Mantra)", "port": Int(Door.port),
-            "functions": ["record.app": "{bundle, out, gain_db?, seconds?} record one app's sound (ScreenCaptureKit); stops at seconds or record.stop",
+            "functions": ["record.app": "{bundle, out, gain_db?, seconds?, hold_voice?} record one app's sound (process tap, or ScreenCaptureKit for Firefox); stops at seconds or record.stop",
                           "record.suno": "{out, url?} record the song playing in Suno in Firefox, from its start to its end, one WAV; returns at once, see record.status",
+                          "record.input": "{device, out, seconds?, hold_voice? (default true)} (v20) one take from an input device chosen by a part of its name; the input chosen before comes back afterwards",
                           "record.status": "{} recording?, elapsed, left, title, duration, file, last result",
                           "record.stop": "{} stop and save the take now", "permissions": "{} granted / missing permissions",
                           "chrome.send": "{cmd, args} a command for the Chrome Suno Controller extension (state, list, open, play, pause, record, create); returns id",
@@ -124,10 +127,16 @@ final class Door {
             guard main({ REC.recording }) else { return ["ok": false, "message": "not recording"] }
             session?.cancel = true
             return ["ok": true, "message": "stopping; see record.status"]
-        case "record.app", "record.suno":
+        case "record.app", "record.suno", "record.input":
             guard !main({ REC.recording }), (getJob()["state"] as? String) != "recording" else { return ["ok": false, "message": "already recording"] }
-            guard Permissions.allowed("Screen Recording") else { return ["ok": false, "message": "Screen Recording is not allowed for Sound Recorder (Mantra)", "missing": ["Screen Recording"]] }
+            let bundle = (a["bundle"] as? String) ?? "org.mozilla.firefox"
+            // v20: a process tap (any app CoreAudio sees, e.g. Blue Cat's PatchWork) needs System Audio Recording, not Screen Recording
+            let needsScreen = fn == "record.suno" || (fn == "record.app" && !ProcTap.preferred(bundle))
+            guard !needsScreen || Permissions.allowed("Screen Recording") else { return ["ok": false, "message": "Screen Recording is not allowed for Sound Recorder (Mantra)", "missing": ["Screen Recording"]] }
+            if fn == "record.input" && (a["device"] as? String ?? "").isEmpty { return ["ok": false, "message": "device (a part of the input device's name) is required"] }
             guard let out = a["out"] as? String else { return ["ok": false, "message": "out (file path) is required"] }
+            // v20: hold_voice writes ~/.voice/recording.flag for the whole take, so the voice engine keeps quiet (a microphone take)
+            let holdVoice = (a["hold_voice"] as? Bool) ?? (fn == "record.input")
             let gain = (a["gain_db"] as? Double) ?? -3
             main { REC.appGain = Float(pow(10, gain / 20)) }
             let url = expand(out)
@@ -136,7 +145,6 @@ final class Door {
             lock.lock(); job = [:]; lock.unlock()          // v13: a fresh job, no notes or errors left from the last take
             setJob("state", "recording"); setJob("file", url.path); setJob("kind", fn); setJob("started", ISO8601DateFormatter().string(from: started))
             let sess = SunoSession(REC); session = sess
-            let bundle = (a["bundle"] as? String) ?? "org.mozilla.firefox"
             let secs = a["seconds"] as? Double
             let song = a["url"] as? String
             let trim = (a["trim"] as? Bool) ?? false
@@ -147,8 +155,14 @@ final class Door {
                     take = (a["wait_for_play"] as? Bool == true ? sess.recordWhenPressed : { sess.recordSong(log: $0) })({ [weak self] m in self?.setJob("note", m) })
                     _ = 0 // { [weak self] m in self?.setJob("note", m) })
                     self.setJob("title", Firefox.probe().title)
+                } else if fn == "record.input" {
+                    if holdVoice { RecordingFlag.set(true) }
+                    take = sess.recordInput(device: a["device"] as? String ?? "", seconds: secs)
+                    if holdVoice { RecordingFlag.set(false) }
                 } else {
+                    if holdVoice { RecordingFlag.set(true) }
                     take = sess.recordApp(bundle: bundle, seconds: secs)
+                    if holdVoice { RecordingFlag.set(false) }
                 }
                 if trim, let t0 = take { take = Door.trimmed(t0) }
                 guard let t = take else {
@@ -166,7 +180,7 @@ final class Door {
             }
             return ["ok": true, "message": "recording started; poll record.status", "file": url.path]
         default:
-            return ["ok": false, "message": "functions: record.app record.suno record.status record.stop permissions chrome.send chrome.result chrome.state chrome.poll chrome.reply"]
+            return ["ok": false, "message": "functions: record.app record.suno record.input record.status record.stop permissions chrome.send chrome.result chrome.state chrome.poll chrome.reply"]
         }
     }
 }

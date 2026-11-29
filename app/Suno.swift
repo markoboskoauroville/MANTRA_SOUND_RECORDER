@@ -243,6 +243,32 @@ extension SunoSession {
         DispatchQueue.main.sync { r.stopRecording(); take = r.takes.last }
         return take
     }
+
+    /// v20 (29.11.2026, the Teleprompter rig): one take from an input device chosen by a part of its name (the Rode, or the
+    /// device PatchWork plays into); the input chosen before is chosen again afterwards, so his setting stays his
+    func recordInput(device: String, seconds: Double?) -> Take? {
+        var before = "", found = false, count = 0
+        DispatchQueue.main.sync { before = r.inUID; count = r.takes.count; found = r.chooseInput(named: device) }
+        guard found else { failure = "no input device named \(device)"; return nil }
+        var waited = 0.0
+        while !(DispatchQueue.main.sync { r.canRecord }) && waited < 10 { Thread.sleep(forTimeInterval: 0.2); waited += 0.2 }
+        guard DispatchQueue.main.sync(execute: { r.canRecord }) else {
+            failure = "the input \(device) did not open (Microphone permission?)"
+            DispatchQueue.main.sync { if !before.isEmpty { r.chooseInput(before) } }
+            return nil
+        }
+        Thread.sleep(forTimeInterval: 0.3)                       // the first buffers in, the meter moving
+        DispatchQueue.main.sync { r.record() }
+        let start = Date()
+        while !cancel && (seconds == nil || Date().timeIntervalSince(start) < seconds!) { Thread.sleep(forTimeInterval: 0.1) }
+        var take: Take?
+        DispatchQueue.main.sync {
+            r.stopRecording()
+            take = r.takes.count > count ? r.takes.last : nil
+            if !before.isEmpty { r.chooseInput(before) }
+        }
+        return take
+    }
 }
 
 extension Recorder { static let fireUID = "app:org.mozilla.firefox"; static let chromeUID = "app:com.google.Chrome" }
