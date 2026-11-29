@@ -1363,7 +1363,9 @@ enum RunningApps {
             seen.insert(b)
             out.append(Device(id: 0, name: a.localizedName ?? b, uid: "app:" + b, inputs: 2, outputs: 0))
         }
-        return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        // v23: an app's own helper app ("Claude Helper") is not a second entry: its parent's tap already takes it
+        let own = out.filter { d in !out.contains { d.uid != $0.uid && d.uid.hasPrefix($0.uid + ".") } }
+        return own.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 }
 
