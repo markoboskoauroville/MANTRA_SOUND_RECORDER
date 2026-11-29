@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 21
+let VERSION = 22
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {
@@ -40,7 +40,6 @@ struct Root: View {
     @ObservedObject var r: Recorder
     @State private var missing = Permissions.missing
     @State private var contentHeight: CGFloat = 0
-    @State private var tick = 0
     let margin: CGFloat = 14
 
     func checkPermissions() {
@@ -80,11 +79,7 @@ struct Root: View {
         .frame(minWidth: 600, idealWidth: 720, maxWidth: .infinity, minHeight: 520, idealHeight: 540, maxHeight: .infinity)
         .environment(\.colorScheme, .dark)
         // v18: a permission granted while the app runs is used at once: checked every second, and when the app is brought to the front
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            checkPermissions()
-            tick += 1
-            if tick % 3 == 0 { r.retryApp() }
-        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in checkPermissions() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in checkPermissions() }
         .onAppear { Permissions.askAtStart() }
     }
@@ -189,9 +184,12 @@ struct DevicesPanel: View {
                       extra: AnyView(Color.clear.frame(width: 30, height: 30))) { r.chooseOutput($0) }
             DeviceRow(icon: "mic.fill", name: "Input", meter: r.inMeter, mono: r.recMono,
                       volume: r.sliderPos(input: true), boost: r.inBoost, gain: r.gainDB(input: true), zeroAt: r.inZeroAt, onDevice: r.inOnDevice, setVolume: { r.setSlider(input: true, $0) },
-                      devices: r.inputs, uid: r.inUID, enabled: !r.recording, fill: Ink.rowGreen,
+                      devices: r.inputs, uid: r.menuInUID, enabled: !r.recording, fill: Ink.rowGreen,
                       extra: AnyView(AutoGainKey(r: r)), iconOn: r.monitorOn,
-                      iconToggle: { withAnimation(.easeOut(duration: 0.2)) { r.toggleMonitor() } }) { r.chooseInput($0) }
+                      iconToggle: { withAnimation(.easeOut(duration: 0.2)) { r.toggleMonitor() } }) { uid in
+                r.chooseInput(uid)
+                if uid == Recorder.appEntryUID { UserDefaults.standard.set(true, forKey: "apprecOpen") }   // v22: show where the app is picked
+            }
             if r.monitorOn { MonitorRow(r: r).transition(.opacity.combined(with: .move(edge: .top))) }
             FormatRow(r: r)
             if let n = r.gainNote {
@@ -200,6 +198,10 @@ struct DevicesPanel: View {
             }
             if let n = r.restartNote {
                 Text(n).font(.system(size: 11)).foregroundStyle(Ink.amber)
+                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 14).padding(.vertical, 6)
+            }
+            if let n = r.appNote {
+                Text(n).font(.system(size: 11)).foregroundStyle(Ink.amber).accessibilityIdentifier("app-note")
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 14).padding(.vertical, 6)
             }
             if let e = r.error {
@@ -342,7 +344,7 @@ struct DeviceRow: View {
             }
             .foregroundStyle(Ink.text).frame(width: 64, alignment: .trailing)
             Picker("", selection: Binding(get: { uid }, set: { choose($0) })) {
-                ForEach(devices) { d in Text(d.name).tag(d.uid) }
+                ForEach(devices, id: \.uid) { d in Text(d.name).tag(d.uid) }   // v22: by uid (the entries with no device share id 0)
             }
             .labelsHidden().pickerStyle(.menu).disabled(!enabled)
             .frame(minWidth: 196, maxWidth: 240)
@@ -521,7 +523,7 @@ struct NextRow: View {
                 Wave(peaks: p, span: max(p.count, Int(10 * r.inRate) / Recorder.block), played: 0,
                      ink: Ink.red, rest: Ink.red, head: false, lit: r.recording)
                 if !r.recording {
-                    Text(r.canRecord ? "● or R records take \(r.nextNumber)" : "the microphone is not allowed yet: PERMISSIONS, top right")
+                    Text(r.canRecord ? "● or R records take \(r.nextNumber)" : (r.inUID.hasPrefix("app:") ? "App audio has no sound yet: see App recorder" : "the microphone is not allowed yet: PERMISSIONS, top right"))
                         .font(.system(size: 12, design: .monospaced)).foregroundStyle(Ink.dim)
                         .multilineTextAlignment(.center).padding()
                 }
@@ -713,6 +715,12 @@ enum Main {
             for d in r.inputs { print(d.name) }
             exit(0)
         }
+        if a.contains("--apps") {
+            // v22: the App recorder's list as it is now (name, bundle id)
+            _ = NSApplication.shared
+            for d in Recorder(live: false).apps { print("\(d.name)\t\(d.uid.dropFirst(4))") }
+            exit(0)
+        }
         if let i = a.firstIndex(of: "--play-test"), i + 1 < a.count {
             // the test take played to an output whose name contains the word: --play-test BlackHole
             exit(playTest(a[i + 1]) ? 0 : 1)
@@ -861,8 +869,15 @@ struct AppRecorderPanel: View {
     @State private var armed = false
     @State private var failed = false
 
-    var apps: [Device] { r.inputs.filter { $0.uid.hasPrefix("app:") } }
-    var chosen: Device? { apps.first { $0.uid == r.inUID } }
+    /// the chosen app, only while it is active: a closed one is remembered but never shown (v22)
+    var chosen: Device? { r.apps.first { $0.uid == "app:" + r.appChoice } }
+    var headline: String { chosen?.name ?? (r.appChoice.isEmpty ? "no app selected" : "nothing selected is running") }
+    var hint: String {
+        if r.apps.isEmpty { return "No app is using sound right now. An app appears here as soon as it opens sound." }
+        if chosen != nil { return "This app's own sound feeds the App audio input. Then press record (R). The Mac's output and input are never touched." }
+        if r.appChoice.isEmpty { return "No app is selected. Pick the app whose sound feeds the App audio input: only apps that are running and using sound are listed." }
+        return "Nothing selected is running. Your choice is kept and comes back by itself; or pick another app."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -870,7 +885,7 @@ struct AppRecorderPanel: View {
                 Image(systemName: isOpen ? "chevron.down" : "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.dim).frame(width: 12)
                 Text("App recorder").font(.system(size: 14, weight: .bold)).foregroundStyle(Ink.text)
                 Spacer()
-                Text(chosen.map { $0.name.replacingOccurrences(of: "App audio (", with: "").replacingOccurrences(of: ")", with: "") } ?? "no app chosen")
+                Text(headline)
                     .font(.system(size: 11)).foregroundStyle(Ink.dim).lineLimit(1)
             }
             .padding(.horizontal, 14).frame(height: 36)
@@ -881,8 +896,8 @@ struct AppRecorderPanel: View {
                 HStack(spacing: 10) {
                     Text("App").font(.system(size: 13)).foregroundStyle(Ink.text).frame(width: 62, alignment: .leading)
                     Picker("", selection: Binding(get: { chosen?.uid ?? "" }, set: { if !$0.isEmpty { r.chooseInput($0) } })) {
-                        if chosen == nil { Text("Choose a running app").tag("") }
-                        ForEach(apps) { d in Text(d.name).tag(d.uid) }
+                        if chosen == nil { Text(r.apps.isEmpty ? "No active app" : "Choose an active app").tag("") }
+                        ForEach(r.apps, id: \.uid) { d in Text(d.name).tag(d.uid) }
                     }
                     .labelsHidden().pickerStyle(.menu).disabled(r.recording)
                     .frame(maxWidth: 320)
@@ -890,7 +905,7 @@ struct AppRecorderPanel: View {
                     Spacer()
                 }
                 .padding(.horizontal, 14).padding(.vertical, 6)
-                Text("Pick any running app: its own sound becomes the Input (also in the Input menu above). Then press record (R). The Mac's output and input are never touched.")
+                Text(hint)
                     .font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14).padding(.bottom, 8)
                 sunoSection

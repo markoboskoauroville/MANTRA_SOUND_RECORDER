@@ -232,7 +232,7 @@ extension SunoSession {
 
     /// one app's sound for `seconds` (nil: until `cancel`), whatever it plays
     func recordApp(bundle: String, seconds: Double?) -> Take? {
-        DispatchQueue.main.sync { r.chooseInput("app:" + bundle) }
+        DispatchQueue.main.sync { r.chooseInput("app:" + bundle); r.openAppNow() }
         var waited = 0.0
         while !(DispatchQueue.main.sync { r.appReady }) && waited < 15 { Thread.sleep(forTimeInterval: 0.2); waited += 0.2 }
         guard DispatchQueue.main.sync(execute: { r.appReady }) else { return nil }

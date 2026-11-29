@@ -7,6 +7,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import AppKit
 
 final class ProcTap: AppSource {
     /// the apps that need it (their sound comes from helper processes)
@@ -27,6 +28,9 @@ final class ProcTap: AppSource {
     private var procID: AudioDeviceIOProcID?
     private var interleaved = true
     private var channels = 2
+    private var tapped: Set<AudioObjectID> = []
+    /// the app's audio processes are no longer the ones this tap was made for (a helper started or ended)
+    func stale(_ bundle: String) -> Bool { Set(Self.processes(bundle).map { $0.0 }) != tapped }
     private let q = DispatchQueue(label: "proctap")
     init(sink: @escaping (UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void) { self.sink = sink }
 
@@ -38,25 +42,42 @@ final class ProcTap: AppSource {
         return AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &v) == noErr ? v : nil
     }
 
-    /// CoreAudio's process objects whose bundle id starts with `bundle` (the app and its helpers)
-    static func processes(_ bundle: String) -> [(AudioObjectID, String, pid_t)] {
+    /// every CoreAudio process object (the processes that opened sound), this app left out
+    static func all() -> [(AudioObjectID, String, pid_t)] {
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size) == noErr, size > 0 else { return [] }
         var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &ids) == noErr else { return [] }
         var out: [(AudioObjectID, String, pid_t)] = []
-        for id in ids {
+        let me = ProcessInfo.processInfo.processIdentifier
+        for id in ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size) {
             let b = (prop(id, kAudioProcessPropertyBundleID, "" as CFString) as String?) ?? ""
             let pid = prop(id, kAudioProcessPropertyPID, pid_t(0)) ?? 0
-            if b.hasPrefix(bundle) { out.append((id, b, pid)) }
+            if pid != me { out.append((id, b, pid)) }
         }
         return out
+    }
+
+    /// a process is the app's when its bundle id is the app's or starts with it and a dot (helpers), when it is the app, or when macOS says it
+    /// works for the app and it is not a Dock app of its own
+    static func belongs(_ p: (AudioObjectID, String, pid_t), to bundle: String, pids: Set<pid_t>) -> Bool {
+        if p.1 == bundle || p.1.hasPrefix(bundle + ".") || pids.contains(p.2) { return true }
+        guard pids.contains(RunningApps.responsible(p.2)) else { return false }
+        return NSRunningApplication(processIdentifier: p.2)?.activationPolicy != .regular
+    }
+
+    /// CoreAudio's process objects of one app (the app and its helpers)
+    static func processes(_ bundle: String) -> [(AudioObjectID, String, pid_t)] {
+        guard !bundle.isEmpty else { return [] }
+        let pids = Set(RunningApps.running(bundle).map { $0.processIdentifier })
+        return all().filter { belongs($0, to: bundle, pids: pids) }
     }
 
     func start(bundle: String) async throws {
         let procs = Self.processes(bundle)
         guard !procs.isEmpty else { throw Self.err(1, "\(bundle) has no audio process (is it running?)") }
+        tapped = Set(procs.map { $0.0 })
         let desc = CATapDescription(stereoMixdownOfProcesses: procs.map { $0.0 })
         desc.uuid = UUID(); desc.name = "Sound Recorder (Mantra) tap"; desc.isPrivate = true; desc.muteBehavior = .unmuted
         var t = AudioObjectID(kAudioObjectUnknown)

@@ -166,7 +166,7 @@ final class Door {
                 }
                 if trim, let t0 = take { take = Door.trimmed(t0) }
                 guard let t = take else {
-                    self.setJob("state", "failed"); self.setJob("error", sess.failure ?? self.main { REC.error ?? "no take" })
+                    self.setJob("state", "failed"); self.setJob("error", sess.failure ?? self.main { REC.error ?? REC.appNote ?? "no take" })
                     self.setJob("action", "record again: the partial take was deleted")
                     try? FileManager.default.removeItem(at: url); return }
                 do {

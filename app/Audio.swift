@@ -298,6 +298,14 @@ enum GainStep: Equatable { case idle, listening, adjusting, done, failed }
 
 final class Recorder: ObservableObject {
     @Published var inputs: [Device] = []
+    /// v22: the apps that are active now (running AND registered with CoreAudio for sound): the App recorder's list only
+    @Published private(set) var apps: [Device] = []
+    /// v22: the app whose sound feeds the "App audio" input (bundle id, "" = none). Kept while that app is closed.
+    @Published private(set) var appChoice = ""
+    /// v22: the plain line while App audio has no sound source (nothing chosen, or the chosen app is not running)
+    @Published private(set) var appNote: String?
+    private var tapStarting = false
+    static let appEntryUID = "appaudio"
     @Published var outputs: [Device] = []
     @Published private(set) var inUID = ""
     @Published private(set) var outUID = ""
@@ -429,8 +437,14 @@ final class Recorder: ObservableObject {
         self.live = live
         refreshDevices()
         let d = UserDefaults.standard
-        inUID = pick(d.string(forKey: "input"), inputs, Devices.defaultDevice(input: true))
+        inUID = pick(d.string(forKey: "input"), inputs.filter { $0.id != 0 }, Devices.defaultDevice(input: true))
         outUID = pick(d.string(forKey: "output"), outputs, Devices.defaultDevice(input: false))
+        // v22: the app choice has its own key; before v22 it was only the input ("app:<bundle>")
+        appChoice = d.string(forKey: "appChoice") ?? ""
+        if appChoice.isEmpty && inUID.hasPrefix("app:") {
+            appChoice = String(inUID.dropFirst(4))
+            if live && !appChoice.isEmpty { d.set(appChoice, forKey: "appChoice") }
+        }
         if d.object(forKey: "inGain") != nil { inSoft = d.float(forKey: "inGain") }
         if d.object(forKey: "outGain") != nil { outSoft = d.float(forKey: "outGain") }
         if d.object(forKey: "inBoost") != nil { inBoost = min(max(d.float(forKey: "inBoost"), 1), Self.maxBoost) }
@@ -450,15 +464,11 @@ final class Recorder: ObservableObject {
             // v18: the app list follows the apps as they start and quit
             let nc = NSWorkspace.shared.notificationCenter
             for n in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-                nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.refreshDevices() }
+                nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.follow() }
             }
-        }
-        if live {   // v19: re-read the running apps every 2 s, so a closed app leaves the list; published only when it changed
-            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-                guard let self = self else { return }
-                let now = RunningApps.devices(keeping: self.inUID).map { $0.uid + $0.name }
-                if now != self.inputs.filter({ $0.uid.hasPrefix("app:") }).map({ $0.uid + $0.name }) { self.refreshDevices() }
-            }
+            // v19, v22: re-read the devices and the active apps every 2 s (an app registers for sound after it starts, a new
+            // aggregate gets its channels after it appears); published only when something changed
+            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.follow() }
             RunLoop.main.add(t, forMode: .common)
         }
         timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
@@ -478,21 +488,43 @@ final class Recorder: ObservableObject {
         return list.first(where: { $0.id == def })?.uid ?? list.first?.uid ?? ""
     }
 
+    /// v22 (Marko, 29.11.2026): the input devices, BlackHole 2ch first, the other BlackHole variants next, then every
+    /// other input device (virtual and aggregate drivers too), and exactly one "App audio" entry. Left out: only the
+    /// private devices this app and macOS make for themselves.
+    static func inputList(_ all: [Device]) -> [Device] {
+        let real = all.filter { $0.inputs > 0 && !isPrivate($0) }
+        let first = real.filter { $0.name.caseInsensitiveCompare("BlackHole 2ch") == .orderedSame }
+        let holes = real.filter { d in d.name.localizedCaseInsensitiveContains("blackhole") && !first.contains(d) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let rest = real.filter { !$0.name.localizedCaseInsensitiveContains("blackhole") }
+        return first + holes + rest + [Device(id: 0, name: "App audio", uid: appEntryUID, inputs: 2, outputs: 0)]
+    }
+    /// the process tap's own aggregate, and CoreAudio's per-process default aggregate
+    static func isPrivate(_ d: Device) -> Bool {
+        d.uid.hasPrefix("mantra.soundrecorder.tap.") || d.uid.hasPrefix("CADefaultDeviceAggregate") || d.name.hasPrefix("CADefaultDeviceAggregate")
+    }
+
     func refreshDevices() {
         let all = Devices.all()
-        // v15 (Marko, 10.11.2026: "don't mention black hole. Just write in the inputs: "App audio" in the parentheses. Which
-        // app is that"): the app sources read "App audio (<app>)", and the BlackHole device is not offered as an input
-        inputs = all.filter { $0.inputs > 0 && !$0.name.localizedCaseInsensitiveContains("blackhole") }
-            + RunningApps.devices(keeping: inUID)
-        let closed = inUID.hasPrefix("app:") && inputs.first(where: { $0.uid == inUID })?.name.hasSuffix("closed)") == true
-        if closed && error == nil { error = "The chosen app is closed: pick another app or an input device." }
-        else if !closed && error == "The chosen app is closed: pick another app or an input device." { error = nil }
-        outputs = [Device(id: 0, name: "None (no output)", uid: "none", inputs: 0, outputs: 2)] + all.filter { $0.outputs > 0 }
+        let i = Self.inputList(all)
+        if i != inputs { inputs = i }
+        let o = [Device(id: 0, name: "None (no output)", uid: "none", inputs: 0, outputs: 2)] + all.filter { $0.outputs > 0 && !Self.isPrivate($0) }
+        if o != outputs { outputs = o }
+        let now = RunningApps.devices()
+        if now != apps { apps = now }
+    }
+
+    /// every 2 s and when an app starts or quits: the menus follow, and the App audio input follows its app
+    private func follow() {
+        let before = inputs + outputs
+        refreshDevices()
+        if before != inputs + outputs { devicesChanged() }
+        syncApp()
     }
 
     private func devicesChanged() {
         refreshDevices()
-        let i = pick(inUID, inputs, Devices.defaultDevice(input: true))
+        let i = inUID.hasPrefix("app:") ? inUID : pick(inUID, inputs.filter { $0.id != 0 }, Devices.defaultDevice(input: true))
         let o = pick(outUID, outputs, Devices.defaultDevice(input: false))
         if i != inUID { if recording { stopRecording() }; stopAutoGain(); inUID = i; startInput() }
         if o != outUID { pause(restart: false); outUID = o; applyMonitor() }
@@ -551,8 +583,15 @@ final class Recorder: ObservableObject {
     }
 
     // ---------------------------------------------------------------- choosing
-    func chooseInput(_ uid: String) {
-        guard uid != inUID, !recording else { return }
+    /// a device uid, "app:<bundle id>" (that app becomes the App audio source), or the menu's one "App audio" entry
+    func chooseInput(_ chosen: String) {
+        let uid = chosen == Self.appEntryUID ? "app:" + appChoice : chosen
+        guard !recording else { return }
+        if uid.hasPrefix("app:") && uid.count > 4 {
+            appChoice = String(uid.dropFirst(4))
+            if live { UserDefaults.standard.set(appChoice, forKey: "appChoice") }
+        }
+        guard uid != inUID else { return }
         stopAutoGain()
         setBoost(1)
         inUID = uid
@@ -560,6 +599,9 @@ final class Recorder: ObservableObject {
         watchVolumes()
         startInput()
     }
+
+    /// what the Input menu shows as chosen: one entry stands for every app source
+    var menuInUID: String { inUID.hasPrefix("app:") ? Self.appEntryUID : inUID }
 
     func chooseOutput(_ uid: String) {
         guard uid != outUID else { return }
@@ -574,8 +616,13 @@ final class Recorder: ObservableObject {
 
     func chooseInput(named part: String) -> Bool {
         // the tests (--gain-test BlackHole) may name a device the menu hides: look in every device
-        guard let d = (inputs + Devices.all().filter { $0.inputs > 0 }).first(where: { $0.name.localizedCaseInsensitiveContains(part) }) else { return false }
-        chooseInput(d.uid)
+        if let d = (inputs + Devices.all().filter { $0.inputs > 0 }).first(where: { $0.name.localizedCaseInsensitiveContains(part) }) {
+            chooseInput(d.uid)
+            return true
+        }
+        // the names the Input menu had before v22: "App audio (<app>)"
+        guard let a = apps.first(where: { "App audio (\($0.name))".localizedCaseInsensitiveContains(part) }) else { return false }
+        chooseInput(a.uid)
         return true
     }
 
@@ -588,14 +635,48 @@ final class Recorder: ObservableObject {
         return true
     }
 
-    var inputName: String { inputs.first { $0.uid == inUID }?.name ?? "no input" }
+    var inputName: String { inUID.hasPrefix("app:") ? "App audio" : (inputs.first { $0.uid == inUID }?.name ?? "no input") }
     var outputName: String { outputs.first { $0.uid == outUID }?.name ?? "no output" }
 
-    /// the window asks every 2 s; the microphone allowed while the app runs starts the input at once
+    /// the window asks when a permission changes; the microphone allowed while the app runs starts the input at once
     func permissionsChanged() { if live && inProc == nil && !(inUID.hasPrefix("app:") && tap != nil) { startInput() } }
 
-    /// v18: an app input that failed (permission, app not playing yet) is tried again every 3 s while idle
-    func retryApp() { if live && inUID.hasPrefix("app:") && appError != nil && tap == nil && !recording { startInput() } }
+    /// v22: the App audio input follows the chosen app: opened when it is active, let go when it quits, opened again when
+    /// it returns (or when its helper processes change), without asking anything
+    func syncApp() {
+        guard live, inUID.hasPrefix("app:") else { if appNote != nil { appNote = nil }; return }
+        let b = String(inUID.dropFirst(4))
+        var note: String?
+        if b.isEmpty {
+            dropTap()
+            note = "No app is selected: App audio has no sound until you pick one in App recorder."
+        } else if !RunningApps.isRunning(b) && !(tap != nil && !ProcTap.processes(b).isEmpty) {
+            if !recording { dropTap() }
+            note = "Nothing you selected is running: App audio has no sound. It comes back by itself when that app runs again."
+        } else {
+            if let p = tap as? ProcTap, p.running, !recording, p.stale(b) { dropTap() }          // new or gone helper processes
+            if let t = tap, !t.running, !tapStarting, !recording { dropTap() }                   // macOS ended the capture
+            if tap == nil && !recording {
+                // registered for sound; Firefox through ScreenCaptureKit needs no registration (as before)
+                if !ProcTap.processes(b).isEmpty || b == "org.mozilla.firefox" { startApp() }
+                else { note = "The selected app has not opened any sound yet: App audio starts as soon as it does." }
+            }
+        }
+        if note != appNote { appNote = note }
+    }
+
+    /// the door's record.app: a running app is opened even before it registers for sound (ScreenCaptureKit, as before v22)
+    func openAppNow() {
+        guard live, inUID.hasPrefix("app:"), tap == nil, !recording else { return }
+        let b = String(inUID.dropFirst(4))
+        if !b.isEmpty && (RunningApps.isRunning(b) || !ProcTap.processes(b).isEmpty) { appNote = nil; startApp() }
+    }
+
+    private func dropTap() {
+        tap?.stop(); tap = nil; tapStarting = false
+        if appError != nil { if error == appError { error = nil }; appError = nil }
+        rawInL = 0; rawInR = 0
+    }
 
     /// v18: Screen Recording granted while the app runs: the app source is opened again at once; when macOS still refuses
     /// (it wants a restart for this one) the app relaunches itself, only with no takes and no recording; else an amber line
@@ -640,12 +721,22 @@ final class Recorder: ObservableObject {
         // a CoreAudio process tap on all of Chrome's processes. Other apps keep ScreenCaptureKit (as OBS).
         let t: AppSource = ProcTap.preferred(bundle) ? ProcTap(sink: sinkFn) : AppTap(sink: sinkFn)
         tap = t
+        tapStarting = true
+        let name = RunningApps.name(bundle)
         inRate = 48000
         availRates = []; rateNote = nil
         Task { @MainActor in
-            do { try await t.start(bundle: bundle); self.inRate = t.rate; self.appError = nil; self.error = nil }
-            catch { self.appError = "\(self.inputName.replacingOccurrences(of: "App audio (", with: "").replacingOccurrences(of: ")", with: "")) audio would not start: \(error.localizedDescription). \(t is ProcTap ? "System Audio Recording" : "Screen Recording") must be allowed for this app."
-                    self.error = self.appError; self.tap = nil }
+            do {
+                try await t.start(bundle: bundle)
+                guard (self.tap as AnyObject?) === (t as AnyObject) else { t.stop(); return }   // let go while it was starting
+                self.tapStarting = false; self.inRate = t.rate; self.appError = nil; self.error = nil
+                if self.monitorOn { self.applyMonitor() }                       // v22: an app that came back later
+            } catch {
+                guard (self.tap as AnyObject?) === (t as AnyObject) else { return }
+                self.tapStarting = false
+                self.appError = "\(name) audio would not start: \(error.localizedDescription). \(t is ProcTap ? "System Audio Recording" : "Screen Recording") must be allowed for this app."
+                self.error = self.appError; t.stop(); self.tap = nil
+            }
         }
     }
     var elapsedNow: Double { current?.seconds ?? 0 }
@@ -655,7 +746,7 @@ final class Recorder: ObservableObject {
     private func startInput() {
         stopInput()
         defer { applyMonitor() }
-        if inUID.hasPrefix("app:") { guard live else { return }; startApp(); return }
+        if inUID.hasPrefix("app:") { error = nil; syncApp(); return }
         if live { applyRate() }
         // v21: a device the menu hides (BlackHole, chosen by the door's record.input) is found among all devices too
         guard live, !inUID.hasPrefix("app:"), Permissions.allowed("Microphone"),
@@ -699,8 +790,8 @@ final class Recorder: ObservableObject {
     private func stopInput() {
         if let p = inProc { AudioDeviceStop(inDev, p); AudioDeviceDestroyIOProcID(inDev, p) }
         inProc = nil
-        tap?.stop(); tap = nil
-        rawInL = 0; rawInR = 0
+        dropTap()
+        appNote = nil
     }
 
     var canRecord: Bool { inProc != nil || appReady }
@@ -1236,41 +1327,43 @@ final class Recorder: ObservableObject {
 }
 
 // MANTRA_MANIFEST swift-apps.md, PERMISSIONS: the one this app uses is the microphone (every input device, BlackHole too).
-/// v19: the app list is rebuilt from the live system every time (never cached or accumulated), the way OBS's mac-capture
-/// lists applications (its SCShareableContent applications, the ones that really have windows): every running app that
-/// has a window, as an "App audio (<app>)" input (uid app:<bundle id>). Chrome and Firefox are listed only while running.
-/// Only the currently selected input may stay as a "(closed)" entry until another is picked.
+/// v22 (Marko, 29.11.2026: "Only what's currently active I want to see"): an app is listed only while it is ACTIVE: it is
+/// running AND CoreAudio has a process object for it or for one of its helpers (it opened sound). Rebuilt from the live
+/// system every time; a closed app is never listed.
 enum RunningApps {
-    /// process ids that own at least one real window (layer 0, not tiny), on any Space, minimised too
-    static func windowOwners() -> Set<pid_t> {
-        var s: Set<pid_t> = []
-        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return s }
-        for w in list {
-            guard (w[kCGWindowLayer as String] as? Int) == 0, let pid = w[kCGWindowOwnerPID as String] as? Int else { continue }
-            if let b = w[kCGWindowBounds as String] as? [String: Any], let h = b["Height"] as? Double, let wd = b["Width"] as? Double, h < 40 || wd < 40 { continue }
-            s.insert(pid_t(pid))
-        }
-        return s
+    private typealias Responsible = @convention(c) (pid_t) -> pid_t
+    /// macOS's "which app is this process working for" (Safari's sound comes from a WebKit process); nil if it ever goes
+    private static let responsibleFn: Responsible? = {
+        guard let s = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else { return nil }
+        return unsafeBitCast(s, to: Responsible.self)
+    }()
+    static func responsible(_ pid: pid_t) -> pid_t { responsibleFn?(pid) ?? pid }
+
+    static func running(_ bundle: String) -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundle).filter { !$0.isTerminated }
+    }
+    static func isRunning(_ bundle: String) -> Bool { !running(bundle).isEmpty }
+
+    static func name(_ bundle: String) -> String {
+        if let n = running(bundle).first?.localizedName { return n }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)
+            .map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") } ?? bundle
     }
 
-    static func devices(keeping saved: String?) -> [Device] {
+    /// the active apps, by name: Dock and menu bar apps (not macOS's own background services), never this one
+    static func devices() -> [Device] {
+        let procs = ProcTap.all()
         var seen: Set<String> = []
         if let me = Bundle.main.bundleIdentifier { seen.insert(me) }
-        let owners = windowOwners()
         var out: [Device] = []
-        for a in NSWorkspace.shared.runningApplications where !a.isTerminated && a.activationPolicy != .prohibited && owners.contains(a.processIdentifier) {
+        for a in NSWorkspace.shared.runningApplications where !a.isTerminated && a.activationPolicy != .prohibited {
             guard let b = a.bundleIdentifier, !seen.contains(b) else { continue }
+            if a.activationPolicy == .accessory && (a.bundleURL?.path ?? "/System/").hasPrefix("/System/") { continue }
+            guard procs.contains(where: { ProcTap.belongs($0, to: b, pids: [a.processIdentifier]) }) else { continue }
             seen.insert(b)
-            out.append(Device(id: 0, name: "App audio (\(a.localizedName ?? b))", uid: "app:" + b, inputs: 2, outputs: 0))
+            out.append(Device(id: 0, name: a.localizedName ?? b, uid: "app:" + b, inputs: 2, outputs: 0))
         }
-        out.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        // the selected app that is not running (or has no window) any more: the only closed entry, until he picks another
-        if let s = saved, s.hasPrefix("app:"), !seen.contains(String(s.dropFirst(4))) {
-            let b = String(s.dropFirst(4))
-            let n = NSWorkspace.shared.urlForApplication(withBundleIdentifier: b).map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") } ?? b
-            out.insert(Device(id: 0, name: "App audio (\(n), closed)", uid: s, inputs: 2, outputs: 0), at: 0)
-        }
-        return out
+        return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 }
 
@@ -1278,7 +1371,10 @@ enum Permissions {
     /// what this run needs: Screen Recording for the Firefox capture, the Microphone for a real input device
     static var needed: [String] {
         let inp = UserDefaults.standard.string(forKey: "input") ?? ""
-        if inp.hasPrefix("app:") { return ProcTap.preferred(String(inp.dropFirst(4))) ? [] : ["Screen Recording"] }   // the process tap asks for System Audio Recording by itself
+        if inp.hasPrefix("app:") {   // the process tap asks for System Audio Recording by itself; a closed app needs nothing
+            let b = String(inp.dropFirst(4))
+            return !b.isEmpty && !ProcTap.preferred(b) && RunningApps.isRunning(b) ? ["Screen Recording"] : []
+        }
         return ["Microphone"]
     }
     /// v18: the system's own microphone question at start (once, while undetermined), the input opens the moment it is granted
