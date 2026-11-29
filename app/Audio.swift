@@ -305,6 +305,16 @@ final class Recorder: ObservableObject {
     /// v22: the plain line while App audio has no sound source (nothing chosen, or the chosen app is not running)
     @Published private(set) var appNote: String?
     private var tapStarting = false
+    /// v24: the controller's name while remote mode is on (app/Remote.swift)
+    @Published var remote: String?
+    /// v24: the controller quit or stopped calling while a take runs: the record key may stop it
+    @Published var remoteLost = false
+    var remoteBundle: String?, remoteHadApp = false, remoteCall = Date(), remoteIdle = Date(), restorePending = false
+    private var ticks = 0
+    /// v24: where EXPORT last wrote, and how many takes it held
+    @Published var exportedTo: URL?
+    @Published var exportedCount = 0
+    func setAppChoice(_ b: String) { appChoice = b }
     static let appEntryUID = "appaudio"
     @Published var outputs: [Device] = []
     @Published private(set) var inUID = ""
@@ -483,7 +493,7 @@ final class Recorder: ObservableObject {
         startInput()
     }
 
-    private func pick(_ saved: String?, _ list: [Device], _ def: AudioDeviceID) -> String {
+    func pick(_ saved: String?, _ list: [Device], _ def: AudioDeviceID) -> String {
         if let s = saved, list.contains(where: { $0.uid == s }) || (s.hasPrefix("app:") && !s.isEmpty && saved != nil) { return saved! }
         return list.first(where: { $0.id == def })?.uid ?? list.first?.uid ?? ""
     }
@@ -584,18 +594,19 @@ final class Recorder: ObservableObject {
 
     // ---------------------------------------------------------------- choosing
     /// a device uid, "app:<bundle id>" (that app becomes the App audio source), or the menu's one "App audio" entry
-    func chooseInput(_ chosen: String) {
+    func chooseInput(_ chosen: String, save: Bool = true) {
+        let keep = live && save && remote == nil          // v24: what a controller chooses is never saved as his choice
         let uid = chosen == Self.appEntryUID ? "app:" + appChoice : chosen
         guard !recording else { return }
         if uid.hasPrefix("app:") && uid.count > 4 {
             appChoice = String(uid.dropFirst(4))
-            if live { UserDefaults.standard.set(appChoice, forKey: "appChoice") }
+            if keep { UserDefaults.standard.set(appChoice, forKey: "appChoice") }
         }
         guard uid != inUID else { return }
         stopAutoGain()
         setBoost(1)
         inUID = uid
-        if live { UserDefaults.standard.set(uid, forKey: "input") }
+        if keep { UserDefaults.standard.set(uid, forKey: "input") }
         watchVolumes()
         startInput()
     }
@@ -797,7 +808,11 @@ final class Recorder: ObservableObject {
     var canRecord: Bool { inProc != nil || appReady }
 
     // ---------------------------------------------------------------- recording
-    func toggleRecord() { recording ? stopRecording() : record() }
+    /// the window's record key and R: off in remote mode, except to stop a take whose controller is lost
+    func toggleRecord() {
+        if remote != nil { if remoteLost && recording { Door.shared.cancelJob() }; return }
+        recording ? stopRecording() : record()
+    }
 
     /// a take that did not finish is deleted from the session, never kept
     func discard(_ t: Take) { takes.removeAll { $0.id == t.id }; if let u = t.savedTo { try? FileManager.default.removeItem(at: u) } }
@@ -1192,13 +1207,13 @@ final class Recorder: ObservableObject {
     // 1.5 dB (the gear); then ✓ for 4 s and it is off by itself. ! when no sound came in 15 s or the volume ran out.
     func toggleAutoGain() {
         if gain == .listening || gain == .adjusting { stopAutoGain(); return }
-        guard !recording else { return }
+        guard !recording, remote == nil else { return }
         guard inProc != nil || appReady else { if !inUID.hasPrefix("app:") { Permissions.openMissing() }; return }
         gain = .listening; gListenStart = Date(); gRound = 0
         gainNote = "AUTO GAIN: sing or play as loud as you will record"
     }
 
-    private func stopAutoGain() { gain = .idle; gainNote = nil }
+    func stopAutoGain() { gain = .idle; gainNote = nil }
 
     private func failGain(_ why: String) { gain = .failed; gStart = Date(); gainNote = "AUTO GAIN: " + why }
 
@@ -1268,6 +1283,8 @@ final class Recorder: ObservableObject {
     // ---------------------------------------------------------------- 30 times a second
     private func tick() {
         let dt = 1.0 / 30
+        ticks += 1
+        if live && ticks % 30 == 0 { remoteCheck() }
         if recording { drain() }
         if let t = playingTake {
             t.cursor = pPos

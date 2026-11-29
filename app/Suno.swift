@@ -246,6 +246,7 @@ extension SunoSession {
 
     /// v20 (29.11.2026, the Teleprompter rig): one take from an input device chosen by a part of its name (the Rode, or the
     /// device PatchWork plays into); the input chosen before is chosen again afterwards, so his setting stays his
+    /// (v24: in remote mode the controller's device stays in the Input menu; his own comes back when remote mode ends)
     func recordInput(device: String, seconds: Double?) -> Take? {
         var before = "", found = false, count = 0
         DispatchQueue.main.sync { before = r.inUID; count = r.takes.count; found = r.chooseInput(named: device) }
@@ -254,7 +255,7 @@ extension SunoSession {
         while !(DispatchQueue.main.sync { r.canRecord }) && waited < 10 { Thread.sleep(forTimeInterval: 0.2); waited += 0.2 }
         guard DispatchQueue.main.sync(execute: { r.canRecord }) else {
             failure = "the input \(device) did not open in 10 s (Microphone permission, or the device is busy)"
-            DispatchQueue.main.sync { if !before.isEmpty { r.chooseInput(before) } }
+            DispatchQueue.main.sync { if !before.isEmpty && r.remote == nil { r.chooseInput(before) } }
             return nil
         }
         Thread.sleep(forTimeInterval: 0.3)                       // the first buffers in, the meter moving
@@ -265,7 +266,7 @@ extension SunoSession {
         DispatchQueue.main.sync {
             r.stopRecording()
             take = r.takes.count > count ? r.takes.last : nil
-            if !before.isEmpty { r.chooseInput(before) }
+            if !before.isEmpty && r.remote == nil { r.chooseInput(before) }
         }
         return take
     }

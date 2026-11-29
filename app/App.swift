@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 23
+let VERSION = 24
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {
@@ -57,8 +57,13 @@ struct Root: View {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 12) {
                     TopRow(missing: missing)
+                    if let c = r.remote {
+                        Text("REMOTE: \(c) records. " + (r.remoteLost ? "It is not answering: the record key stops the take." : "The record key here is off."))
+                            .font(.system(size: 12, weight: .bold)).foregroundStyle(Ink.amber)
+                            .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("remote")
+                    }
                     DevicesPanel(r: r)
-                    AppRecorderPanel(r: r)
+                    if r.remote == nil { AppRecorderPanel(r: r) }          // v24: remote mode shows only what is needed
                     TakesPanel(r: r)
                     Footer()
                 }
@@ -76,7 +81,8 @@ struct Root: View {
         }
         .ignoresSafeArea(.container, edges: .top)          // the top row sits in the hidden title bar, beside the traffic lights
         .background(Ink.ground)
-        .frame(minWidth: 600, idealWidth: 720, maxWidth: .infinity, minHeight: 520, idealHeight: 540, maxHeight: .infinity)
+        .frame(minWidth: 600, idealWidth: 720, maxWidth: .infinity, minHeight: r.remote == nil ? 520 : Compact.height, idealHeight: 540, maxHeight: .infinity)
+        .onChange(of: r.remote != nil) { Compact.set(r.remote != nil) }
         .environment(\.colorScheme, .dark)
         // v18: a permission granted while the app runs is used at once: checked every second, and when the app is brought to the front
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in checkPermissions() }
@@ -104,6 +110,23 @@ struct Scroller: NSViewRepresentable {
 struct ContentHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// v24: the window made short for remote mode (its top edge stays), and its height given back afterwards
+enum Compact {
+    static let height: CGFloat = 420
+    private static var before: CGFloat?
+    static func set(_ on: Bool) {
+        DispatchQueue.main.async {
+            guard let w = NSApp.windows.first(where: { $0.isVisible && $0.title.hasPrefix("Sound Recorder (Mantra)") }) else { return }
+            var f = w.frame
+            let h: CGFloat
+            if on { if before == nil { before = f.height }; h = min(f.height, 460) }
+            else { guard let b = before else { return }; before = nil; h = b }
+            f.origin.y += f.height - h; f.size.height = h
+            w.setFrame(f, display: true, animate: false)
+        }
+    }
 }
 
 /// the name, TOP, PERMISSIONS while one is missing, ✕ quits (v20; MANTRA_MANIFEST swift-apps.md, no-on-off-button.md)
@@ -184,14 +207,16 @@ struct DevicesPanel: View {
                       extra: AnyView(Color.clear.frame(width: 30, height: 30))) { r.chooseOutput($0) }
             DeviceRow(icon: "mic.fill", name: "Input", meter: r.inMeter, mono: r.recMono,
                       volume: r.sliderPos(input: true), boost: r.inBoost, gain: r.gainDB(input: true), zeroAt: r.inZeroAt, onDevice: r.inOnDevice, setVolume: { r.setSlider(input: true, $0) },
-                      devices: r.inputs, uid: r.menuInUID, enabled: !r.recording, fill: Ink.rowGreen,
-                      extra: AnyView(AutoGainKey(r: r)), iconOn: r.monitorOn,
-                      iconToggle: { withAnimation(.easeOut(duration: 0.2)) { r.toggleMonitor() } }) { uid in
+                      devices: r.inputs, uid: r.menuInUID, enabled: !r.recording && r.remote == nil, fill: Ink.rowGreen,
+                      extra: r.remote == nil ? AnyView(AutoGainKey(r: r)) : AnyView(Color.clear.frame(width: 30, height: 30)), iconOn: r.monitorOn,
+                      iconToggle: (r.remote == nil || r.monitorOn) ? ({ withAnimation(.easeOut(duration: 0.2)) { r.toggleMonitor() } } as () -> Void) : nil) { uid in
                 r.chooseInput(uid)
                 if uid == Recorder.appEntryUID { UserDefaults.standard.set(true, forKey: "apprecOpen") }   // v22: show where the app is picked
             }
-            if r.monitorOn { MonitorRow(r: r).transition(.opacity.combined(with: .move(edge: .top))) }
-            FormatRow(r: r)
+            if r.remote == nil {
+                if r.monitorOn { MonitorRow(r: r).transition(.opacity.combined(with: .move(edge: .top))) }
+                FormatRow(r: r)
+            }
             if let n = r.gainNote {
                 Text(n).font(.system(size: 11, design: .monospaced)).foregroundStyle(r.gain == .failed ? Ink.amber : Ink.text)
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 14).padding(.top, 6)
@@ -439,7 +464,8 @@ struct TakesPanel: View {
         Panel(title: "Takes") {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(r.takes) { t in TakeRow(r: r, t: t) }
-                NextRow(r: r).id("next")
+                if !r.takes.isEmpty { ExportKey(r: r) }
+                if r.remote == nil || r.recording { NextRow(r: r).id("next") }
                 HStack(spacing: 16) {
                     RecordKey(r: r)
                     VStack(alignment: .leading, spacing: 3) {
@@ -449,7 +475,7 @@ struct TakesPanel: View {
                         } else {
                             Text("take \(r.nextNumber)").font(.system(size: 16, weight: .bold, design: .monospaced)).foregroundStyle(Ink.text)
                         }
-                        Text("R record · click a take: play / pause · ⌘-click: jump · Space: the last · A: auto gain")
+                        Text(r.remote.map { "\($0) records · click a take: play / pause · ⌘-click: jump · Space: the last" } ?? "R record · click a take: play / pause · ⌘-click: jump · Space: the last · A: auto gain")
                             .font(.system(size: 10, design: .monospaced)).foregroundStyle(Ink.dim)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -572,7 +598,8 @@ struct Wave: View {
 struct RecordKey: View {
     @ObservedObject var r: Recorder
     var body: some View {
-        let able = r.canRecord || Permissions.missing.contains("Microphone")
+        let off = r.remote != nil && !(r.remoteLost && r.recording)
+        let able = r.remote == nil && (r.canRecord || Permissions.missing.contains("Microphone"))
         ZStack {
             if r.recording {
                 let s = r.current?.seconds ?? 0
@@ -585,9 +612,10 @@ struct RecordKey: View {
             }
         }
         .frame(width: 48, height: 48).contentShape(Circle())
+        .opacity(off ? 0.4 : 1)
         .onTapGesture { r.toggleRecord() }
-        .axButton("Record", id: "record", value: r.recording ? "recording" : "stopped") { r.toggleRecord() }
-        .help("Record (R)")
+        .axButton("Record", id: "record", value: off ? "disabled, remote" : (r.recording ? "recording" : "stopped")) { r.toggleRecord() }
+        .help(r.remote == nil ? "Record (R)" : "Remote mode: the controlling app records")
     }
 }
 
@@ -915,6 +943,7 @@ struct AppRecorderPanel: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Ink.line, lineWidth: 1))
         .onAppear { if isOpen && sunoOpen { watch.start() } }
+        .onDisappear { watch.stop() }
         .onChange(of: isOpen) { if isOpen && sunoOpen { watch.start() } else { watch.stop() } }
         .onChange(of: sunoOpen) { if isOpen && sunoOpen { watch.start() } else { watch.stop() } }
     }

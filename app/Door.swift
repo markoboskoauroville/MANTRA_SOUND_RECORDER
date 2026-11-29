@@ -21,6 +21,11 @@ final class Door {
     private func setJob(_ k: String, _ v: Any) { lock.lock(); job[k] = v; lock.unlock() }
     private func getJob() -> [String: Any] { lock.lock(); defer { lock.unlock() }; return job }
     private var session: SunoSession?
+    /// v24: a take of the door is running (from the answer to record.* until its file is written)
+    var busy: Bool { (getJob()["state"] as? String) == "recording" }
+    func cancelJob() { session?.cancel = true }
+    /// v24: the calls that say the remote controller is alive (the Chrome extension's chrome.* polls are not)
+    private static let signs: Set<String> = ["remote.on", "record.input", "record.app", "record.suno", "record.status", "record.stop", "takes.export"]
     // v13: the Chrome channel (commands for the extension, its replies, its last heartbeat)
     private var cq: [[String: Any]] = []
     private var results: [String: [String: Any]] = [:]
@@ -39,7 +44,10 @@ final class Door {
             "functions": ["record.app": "{bundle, out, gain_db?, seconds?, hold_voice?} record one app's sound (process tap, or ScreenCaptureKit for Firefox); stops at seconds or record.stop",
                           "record.suno": "{out, url?} record the song playing in Suno in Firefox, from its start to its end, one WAV; returns at once, see record.status",
                           "record.input": "{device, out, seconds?, hold_voice? (default true)} (v20) one take from an input device chosen by a part of its name; the input chosen before comes back afterwards",
-                          "record.status": "{} recording?, elapsed, left, title, duration, file, last result",
+                          "record.status": "{} recording?, elapsed, left, title, duration, file, last result, remote (v24), controller",
+                          "remote.on": "{controller, bundle?, device?} (v24) remote mode: compact window, local record off, his input comes back at the end; ends by remote.off, the controller quitting, or 60 s without a record.* / takes.export / remote.on call",
+                          "remote.off": "{} (v24) ends remote mode",
+                          "takes.export": "{paths, out, gap_ms?} (v24) joins WAV files in order, bytes unchanged; same rate/channels/format required; out must not exist",
                           "record.stop": "{} stop and save the take now", "permissions": "{} granted / missing permissions",
                           "chrome.send": "{cmd, args} a command for the Chrome Suno Controller extension (state, list, open, play, pause, record, create); returns id",
                           "chrome.result": "{id} the extension's answer, or pending",
@@ -89,7 +97,26 @@ final class Door {
     private func main<T>(_ f: () -> T) -> T { DispatchQueue.main.sync(execute: f) }
 
     func call(_ fn: String, _ a: [String: Any]) -> [String: Any] {
+        if Door.signs.contains(fn) { main { REC.remoteCalled() } }
         switch fn {
+        case "remote.on":
+            guard let who = a["controller"] as? String, !who.trimmingCharacters(in: .whitespaces).isEmpty else { return ["ok": false, "message": "controller (the controlling app's name) is required"] }
+            let device = a["device"] as? String ?? ""
+            return main { () -> [String: Any] in
+                if let why = REC.remoteOn(controller: who, bundle: a["bundle"] as? String) { return ["ok": false, "remote": REC.remote != nil, "message": why] }
+                var out: [String: Any] = ["ok": true, "remote": true, "controller": who, "timeout_s": Int(Recorder.remoteTimeout), "watching_app": REC.remoteHadApp]
+                if !device.isEmpty && !REC.recording { out["device_found"] = REC.chooseInput(named: device) }
+                out["input"] = REC.inputName
+                return out
+            }
+        case "remote.off":
+            main { REC.remoteOff() }
+            return ["ok": true, "remote": false]
+        case "takes.export":
+            guard let paths = a["paths"] as? [String], !paths.isEmpty else { return ["ok": false, "message": "paths (WAV files, in order) is required"] }
+            guard let out = a["out"] as? String, !out.isEmpty else { return ["ok": false, "message": "out (file path) is required"] }
+            if a["gap_ms"] != nil && !(a["gap_ms"] is NSNumber) { return ["ok": false, "message": "gap_ms must be a whole number"] }
+            return Stitch.wav(paths.map { expand($0) }, to: expand(out), gapMs: (a["gap_ms"] as? NSNumber)?.intValue ?? 0)
         case "permissions":
             var granted: [String] = [], missing: [String] = []
             for p in ["Screen Recording", "Microphone"] { (Permissions.allowed(p) ? { granted.append(p) } : { missing.append(p) })() }
@@ -120,7 +147,9 @@ final class Door {
         case "record.status":
             let j = getJob()
             let rec = main { REC.recording }, el = main { REC.elapsedNow }
-            var r: [String: Any] = ["ok": true, "recording": rec, "elapsed": (el * 10).rounded() / 10, "job": j]
+            let who = main { REC.remote }
+            var r: [String: Any] = ["ok": true, "recording": rec, "elapsed": (el * 10).rounded() / 10, "job": j, "remote": who != nil]
+            if let w = who { r["controller"] = w }
             if let s = session, s.lastDuration > 0 { r["duration"] = s.lastDuration; r["left"] = max(0, s.lastDuration - el) }
             return r
         case "record.stop":
@@ -180,7 +209,7 @@ final class Door {
             }
             return ["ok": true, "message": "recording started; poll record.status", "file": url.path]
         default:
-            return ["ok": false, "message": "functions: record.app record.suno record.input record.status record.stop permissions chrome.send chrome.result chrome.state chrome.poll chrome.reply"]
+            return ["ok": false, "message": "functions: record.app record.suno record.input record.status record.stop remote.on remote.off takes.export permissions chrome.send chrome.result chrome.state chrome.poll chrome.reply"]
         }
     }
 }
