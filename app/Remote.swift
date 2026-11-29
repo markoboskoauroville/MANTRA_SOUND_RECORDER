@@ -29,6 +29,9 @@ extension Recorder {
         remoteCall = Date(); remoteIdle = Date(); restorePending = false
         remoteLost = false
         remote = controller
+        if remoteActivity == nil {
+            remoteActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "remote mode")
+        }
         return nil
     }
 
@@ -37,6 +40,7 @@ extension Recorder {
     func remoteOff() {
         guard remote != nil else { return }
         remote = nil; remoteLost = false
+        if let a = remoteActivity { ProcessInfo.processInfo.endActivity(a); remoteActivity = nil }
         restorePending = true
         restoreInput()
     }

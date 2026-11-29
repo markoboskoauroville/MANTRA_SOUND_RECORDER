@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 24
+let VERSION = 25
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {
@@ -52,31 +52,37 @@ struct Root: View {
     }
 
     var body: some View {
-        GeometryReader { g in
-            ScrollViewReader { sv in
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 12) {
-                    TopRow(missing: missing)
-                    if let c = r.remote {
-                        Text("REMOTE: \(c) records. " + (r.remoteLost ? "It is not answering: the record key stops the take." : "The record key here is off."))
-                            .font(.system(size: 12, weight: .bold)).foregroundStyle(Ink.amber)
-                            .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("remote")
-                    }
-                    DevicesPanel(r: r)
-                    if r.remote == nil { AppRecorderPanel(r: r) }          // v24: remote mode shows only what is needed
-                    TakesPanel(r: r)
-                    Footer()
+        // v25: the top row (and the remote line) stay put; only the page under them scrolls, never under the traffic lights
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                TopRow(missing: missing)
+                if let c = r.remote {
+                    Text("REMOTE: \(c) records. " + (r.remoteLost ? "It is not answering: the record key stops the take." : "The record key here is off."))
+                        .font(.system(size: 12, weight: .bold)).foregroundStyle(Ink.amber)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("remote")
                 }
-                // v6: the page leaves room for the scroll bar while there is one, so nothing goes under it
-                .frame(width: max(0, g.size.width - 2 * margin - (contentHeight > g.size.height + 0.5 ? Scroller.width : 0)),
-                       alignment: .leading)
-                .padding(.horizontal, margin).padding(.bottom, margin)
-                .background(GeometryReader { c in Color.clear.preference(key: ContentHeight.self, value: c.size.height) })
-                .background(Scroller())
             }
-            .onPreferenceChange(ContentHeight.self) { contentHeight = $0 }
-            .onChange(of: r.takes.count) { withAnimation { sv.scrollTo("next", anchor: .bottom) } }
-            .onChange(of: r.recording) { if r.recording { withAnimation { sv.scrollTo("next", anchor: .bottom) } } }
+            .padding(.horizontal, margin)
+            GeometryReader { g in
+                ScrollViewReader { sv in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            DevicesPanel(r: r)
+                            if r.remote == nil { AppRecorderPanel(r: r) }          // v24: remote mode shows only what is needed
+                            TakesPanel(r: r)
+                            Footer()
+                        }
+                        // v6: the page leaves room for the scroll bar while there is one, so nothing goes under it
+                        .frame(width: max(0, g.size.width - 2 * margin - (contentHeight > g.size.height + 0.5 ? Scroller.width : 0)),
+                               alignment: .leading)
+                        .padding(.horizontal, margin).padding(.bottom, margin)
+                        .background(GeometryReader { c in Color.clear.preference(key: ContentHeight.self, value: c.size.height) })
+                        .background(Scroller())
+                    }
+                    .onPreferenceChange(ContentHeight.self) { contentHeight = $0 }
+                    .onChange(of: r.takes.count) { withAnimation { sv.scrollTo(r.remote == nil ? "next" : "export-row", anchor: .bottom) } }
+                    .onChange(of: r.recording) { if r.recording { withAnimation { sv.scrollTo("next", anchor: .bottom) } } }
+                }
             }
         }
         .ignoresSafeArea(.container, edges: .top)          // the top row sits in the hidden title bar, beside the traffic lights
@@ -114,14 +120,14 @@ struct ContentHeight: PreferenceKey {
 
 /// v24: the window made short for remote mode (its top edge stays), and its height given back afterwards
 enum Compact {
-    static let height: CGFloat = 420
+    static let height: CGFloat = 440
     private static var before: CGFloat?
     static func set(_ on: Bool) {
         DispatchQueue.main.async {
             guard let w = NSApp.windows.first(where: { $0.isVisible && $0.title.hasPrefix("Sound Recorder (Mantra)") }) else { return }
             var f = w.frame
             let h: CGFloat
-            if on { if before == nil { before = f.height }; h = min(f.height, 460) }
+            if on { if before == nil { before = f.height }; h = min(f.height, 580) }
             else { guard let b = before else { return }; before = nil; h = b }
             f.origin.y += f.height - h; f.size.height = h
             w.setFrame(f, display: true, animate: false)
@@ -464,7 +470,7 @@ struct TakesPanel: View {
         Panel(title: "Takes") {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(r.takes) { t in TakeRow(r: r, t: t) }
-                if !r.takes.isEmpty { ExportKey(r: r) }
+                if !r.takes.isEmpty { ExportKey(r: r).id("export-row") }
                 if r.remote == nil || r.recording { NextRow(r: r).id("next") }
                 HStack(spacing: 16) {
                     RecordKey(r: r)

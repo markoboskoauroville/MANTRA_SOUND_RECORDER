@@ -310,7 +310,9 @@ final class Recorder: ObservableObject {
     /// v24: the controller quit or stopped calling while a take runs: the record key may stop it
     @Published var remoteLost = false
     var remoteBundle: String?, remoteHadApp = false, remoteCall = Date(), remoteIdle = Date(), restorePending = false
-    private var ticks = 0
+    private var lastCheck = Date.distantPast
+    /// v25: no App Nap while a controller drives the app (its timers run late when the window is behind others)
+    var remoteActivity: NSObjectProtocol?
     /// v24: where EXPORT last wrote, and how many takes it held
     @Published var exportedTo: URL?
     @Published var exportedCount = 0
@@ -1283,8 +1285,7 @@ final class Recorder: ObservableObject {
     // ---------------------------------------------------------------- 30 times a second
     private func tick() {
         let dt = 1.0 / 30
-        ticks += 1
-        if live && ticks % 30 == 0 { remoteCheck() }
+        if live && Date().timeIntervalSince(lastCheck) >= 1 { lastCheck = Date(); remoteCheck() }
         if recording { drain() }
         if let t = playingTake {
             t.cursor = pPos
