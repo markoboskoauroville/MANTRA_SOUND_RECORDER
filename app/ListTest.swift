@@ -7,6 +7,7 @@ import AVFoundation
 enum ListTest {
     static func run(_ dir: URL) -> Bool {
         Keep.root = dir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let r = Recorder(live: false)
         var good = true
         func check(_ what: String, _ ok: Bool) { print((ok ? "PASS " : "FAIL ") + what); if !ok { good = false } }
