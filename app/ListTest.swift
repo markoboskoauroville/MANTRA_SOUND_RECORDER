@@ -67,6 +67,7 @@ enum ListTest {
         r.moveLine("bar", to: 99)
         check("takes of different format are refused: \(r.exportRefusal ?? "-")", r.exportRefusal != nil)
         takeTests(dir, check)
+        groupTests(dir, check)
         print(good ? "ALL PASSED" : "SOMETHING FAILED")
         return good
     }
@@ -190,5 +191,105 @@ extension ListTest {
         check("removing a normalised take keeps both sounds: \(kept)", kept.count == 2 && kept.contains { $0.hasSuffix("(original).wav") })
         r.undoRemove(); r.undoNormalize(x)
         check("and both undos give the original back", r.takes.first?.id == x.id && bits(x.l) != nl && Level.samplePeak(x.l, x.r) < Level.target)
+    }
+}
+
+extension ListTest {
+    /// v29: takes of one group under one row, and the keyboard. Muted: nothing is played, nothing recorded.
+    static func groupTests(_ dir: URL, _ check: (String, Bool) -> Void) {
+        Keep.root = dir.appendingPathComponent("v29")
+        let r = Recorder(live: false)
+        r.muted = true
+        func ids() -> [Int] { r.takes.map { $0.id } }
+        func out() -> [Int] { r.toExport.map { $0.id } }
+        func order() -> String { r.lines.map { $0.id }.joined(separator: " ") }
+        let a = r.addTestTake(seconds: 1), b = r.addTestTake(seconds: 1.1, group: "S1"), c = r.addTestTake(seconds: 1.2, group: "S2"),
+            d = r.addTestTake(seconds: 1.3, group: "S1")
+        check("takes of a group are one row, numbered: \(order())", order() == "t1 g-S1 g-S2 bar" && ids() == [a.id, b.id, d.id, c.id] && b.takeNo == 1 && d.takeNo == 2)
+        check("the newest take is the chosen one; export takes one per row", out() == [a.id, d.id, c.id] && abs(r.exportSeconds - 3.5) < 0.001)
+        check("takes.select chooses", r.select(group: "S1", number: 1)?.id == b.id && out() == [a.id, b.id, c.id])
+        check("takes.select of an unknown take changes nothing", r.select(group: "S1", number: 9) == nil && r.select(group: "nope", number: 1) == nil && out() == [a.id, b.id, c.id])
+        let joined = Keep.root.appendingPathComponent("g.wav")
+        try? FileManager.default.createDirectory(at: Keep.root, withIntermediateDirectories: true)
+        try? r.writeExport(to: joined)
+        check("the export file holds the chosen takes", Int((try? AVAudioFile(forReading: joined))?.length ?? -1) == a.frames + b.frames + c.frames)
+        r.moveLine("g-S1", to: 0)
+        check("a group row moves as a whole: \(order())", order() == "g-S1 t1 g-S2 bar" && ids() == [b.id, d.id, a.id, c.id])
+        r.moveLine("bar", to: 1)
+        check("the bar counts rows", out() == [b.id])
+        r.remove(b); Keep.queue.sync {}
+        check("X on a group row removes the chosen take only", order() == "g-S1 bar t1 g-S2" && ids() == [d.id, a.id, c.id] && out() == [d.id] && r.removed.count == 1)
+        r.undoRemove()
+        check("undo puts it back into the group, chosen", ids() == [b.id, d.id, a.id, c.id] && out() == [b.id] && order() == "g-S1 bar t1 g-S2")
+        r.remove(b); r.remove(d); Keep.queue.sync {}
+        check("the last take of a group takes the row with it: \(order())", order() == "bar t1 g-S2")
+        r.undoRemove(); r.undoRemove()
+        check("two undos give the row back: \(order())", order() == "g-S1 bar t1 g-S2" && ids() == [b.id, d.id, a.id, c.id])
+        r.moveLine("bar", to: 99)
+        r.toggleCollapse(r.shown(r.rows[0]))
+        check("a group row folds as a whole", b.collapsed && d.collapsed && !a.collapsed)
+        // the keyboard
+        func press(_ code: UInt16, _ ch: String = "", shift: Bool = false, option: Bool = false, command: Bool = false) -> Bool {
+            r.keyDown(code: code, chars: ch, shift: shift, option: option, command: command, control: false)
+        }
+        r.focus = nil
+        _ = press(125)
+        check("down arrow focuses the first row", r.focus == "g-S1")
+        _ = press(125); _ = press(126)
+        check("down and up move the focus", r.focus == "g-S1")
+        _ = press(123); let left = r.focusedTake?.id
+        _ = press(124)
+        check("left and right change the take of the group", left == b.id && r.focusedTake?.id == d.id)
+        _ = press(49)
+        check("Space plays the focused take", r.playingID == d.id)
+        _ = press(49)
+        check("Space pauses", r.playingID == nil)
+        _ = press(45, "n")
+        check("N normalizes the focused take only", d.normalized && !b.normalized && !a.normalized)
+        _ = press(45, "n", shift: true)
+        check("shift N undoes it", !d.normalized)
+        _ = press(51)
+        check("Delete removes the focused take", !ids().contains(d.id) && ids().contains(b.id))
+        _ = press(6, "z", command: true)
+        check("command Z brings it back", ids().contains(d.id) && r.focusedTake?.id == d.id)
+        _ = press(125, option: true)
+        check("option down moves the row: \(order())", order() == "t1 g-S1 g-S2 bar")
+        _ = press(8, "c")
+        check("C unfolds the row", !d.collapsed && !b.collapsed)
+        check("a letter that is not ours is passed on", !press(12, "q") && !press(12, "q", command: true))
+        r.remote = "Teleprompter"
+        _ = press(15, "r"); _ = press(49); _ = press(49); _ = press(36); r.toggleRecord()
+        check("remote mode: no key records", r.keyRecords == 0 && !r.recording)
+        r.remote = nil
+        _ = press(15, "r")
+        check("outside remote mode R records", r.keyRecords == 1)
+        // the key line says what works now
+        func keys(_ rec: Bool = false) -> String { r.keyHints(recording: rec).map { $0.key }.joined(separator: " ") }
+        let grouped = r.rows.first { $0.takes.count > 1 }!, single = r.rows.first { $0.takes.count == 1 }!
+        r.removed = []; r.pause()
+        r.focus = grouped.key
+        check("keys on a grouped row: \(keys())", keys() == "Space ↑↓ ←→ ↩ N ⌫ ⌥↑↓ S E ⇧C R A")
+        r.focus = single.key
+        check("keys on a single take: \(keys())", keys() == "Space ↑↓ ↩ N ⌫ ⌥↑↓ S E ⇧C R A")
+        r.focus = "bar"
+        check("keys on the export bar: \(keys())", keys() == "Space ↑↓ ⌥↑↓ ↩ ⇧C R A")
+        r.focus = single.key; r.play(r.shown(single))
+        check("keys while playing start with Space pause", r.keyHints().first == KeyHint(key: "Space", word: "pause"))
+        r.pause()
+        check("keys while recording: \(keys(true))", keys(true) == "R ↑↓ ↩ N ⌫ ⌥↑↓ ⇧C")
+        r.remote = "Teleprompter"
+        check("keys in remote mode offer no recording: \(keys())", !r.keyHints().contains { $0.key == "R" || $0.key == "A" } && !r.keyHints(recording: true).contains { $0.key == "R" })
+        r.remote = nil
+        let held = r.takes; r.takes = []; r.focus = nil
+        check("keys with no takes: \(keys())", keys() == "R A")
+        r.takes = held
+        // what the door reads
+        let tag = TakeTag(["group": " EP00_S1 ", "take": 3, "something_new": ["x": 1]])
+        check("record.input reads group and take and ignores the rest", tag.group == "EP00_S1" && tag.number == 3)
+        let none = TakeTag(["group": "", "take": 3]), wrong = TakeTag(["group": 7, "take": "x"])
+        check("an empty or wrong group is no group", none.group == nil && none.number == nil && wrong.group == nil)
+        r.nextTag = TakeTag(["group": "S1", "take": 7])
+        let e = r.addTestTake(seconds: 1, group: r.nextTag?.group); e.takeNo = r.nextTag?.number
+        check("a new take of a group joins its row and is chosen", r.rows.first { $0.name == "S1" }?.takes.count == 3 && r.shown(r.rows.first { $0.name == "S1" }!).id == e.id && r.select(group: "S1", number: 7)?.id == e.id)
     }
 }

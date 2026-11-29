@@ -110,7 +110,7 @@ extension Recorder {
     var exportSeconds: Double { toExport.reduce(0) { $0 + $1.seconds } }
     /// "Takes 1, 3, 2"
     private var exportName: String {
-        let ids = toExport.map { String($0.id) }
+        let ids = toExport.map { t in t.group.map { "\($0.replacingOccurrences(of: "/", with: "-")) take \(t.takeNo ?? t.id)" } ?? String(t.id) }
         return ids.count > 8 ? "\(ids.count) takes" : (ids.count == 1 ? "Take " : "Takes ") + ids.joined(separator: ", ")
     }
 
@@ -197,7 +197,7 @@ struct ExportBar: View {
                 .contentShape(Rectangle())
                 .onTapGesture { r.exportAll() }
                 .axButton("Export \(info)", id: "export", value: done ? r.exportedTo?.lastPathComponent : info) { r.exportAll() }
-                .help(done ? "Exported as " + (r.exportedTo?.path ?? "") : "The takes above, in this order, joined into one WAV file")
+                .help(done ? "Exported as " + (r.exportedTo?.path ?? "") + " · E" : "The takes above, in this order, joined into one WAV file · E")
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
         .background(RoundedRectangle(cornerRadius: 8).fill(Ink.rowGreen.opacity(0.45)))

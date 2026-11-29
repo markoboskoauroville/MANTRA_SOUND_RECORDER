@@ -294,6 +294,9 @@ final class Take: Identifiable {
     var samplePeak: Float?, truePeak: Float?
     var note: String?
     var disk: [String: DiskCopy] = [:]
+    /// v29: the group (sentence) and number a controller gave it
+    var group: String?
+    var takeNo: Int?
     let made = Date()
     init(id: Int, rate: Double, bits: Int = 24) { self.id = id; self.rate = rate; self.bits = bits }
     var frames: Int { l.count }
@@ -344,6 +347,12 @@ final class Recorder: ObservableObject {
     @Published var removed: [RemovedTake] = []
     /// v26: the line being dragged
     @Published var dragging: String?
+    /// v29: group name -> the chosen take's id; the focused line; the tag of the take the door asks for
+    @Published var chosen: [String: Int] = [:]
+    @Published var focus: String?
+    var nextTag: TakeTag?
+    /// how often the window's record key or R was let through to the recorder (the tests count it)
+    private(set) var keyRecords = 0
     /// v27: set by the tests: playing moves the state only
     var muted = false
     /// the take the last stop added (nil: it added none): what the door saves
@@ -832,12 +841,14 @@ final class Recorder: ObservableObject {
     /// the window's record key and R: off in remote mode, except to stop a take whose controller is lost
     func toggleRecord() {
         if remote != nil { if remoteLost && recording { Door.shared.cancelJob() }; return }
+        keyRecords += 1
+        if muted { return }
         recording ? stopRecording() : record()
     }
 
     /// a take that did not finish is deleted from the session, never kept
     func discard(_ t: Take) {
-        if let i = takes.firstIndex(where: { $0.id == t.id }), let b = barAt, i < b { barAt = b - 1 }
+        if let i = rows.firstIndex(where: { $0.takes.contains { $0.id == t.id } }), rows[i].takes.count == 1, let b = barAt, i < b { barAt = b - 1 }
         takes.removeAll { $0.id == t.id }; if let u = t.savedTo { try? FileManager.default.removeItem(at: u) }
     }
 
@@ -853,6 +864,7 @@ final class Recorder: ObservableObject {
         current = t
         lastStopped = nil
         t.collapsed = live && UserDefaults.standard.bool(forKey: "takesCollapsed")
+        t.group = nextTag?.group; t.takeNo = nextTag?.number; nextTag = nil
         blockMax = 0; blockN = 0
         readPos = max(0, ring.fill() - Int64(preroll * inRate))
         recording = true
@@ -867,7 +879,7 @@ final class Recorder: ObservableObject {
         recording = false
         RecordingFlag.set(false)
         current = nil
-        if t.frames > 1 { takes.append(t); lastID = t.id; nextID += 1; lastStopped = t }
+        if t.frames > 1 { add(t); lastID = t.id; nextID += 1; lastStopped = t }
     }
 
     /// what the input wrote since the last tick, into the take and its waveform
@@ -1328,14 +1340,15 @@ final class Recorder: ObservableObject {
         recording = false
         current = nil
         takes = []
-        removed = []; barAt = nil
+        removed = []; barAt = nil; chosen = [:]; focus = nil
     }
 
     // ---------------------------------------------------------------- tests
     /// a take made of sound instead of a microphone: a tone at -12 dBFS that swells and fades
     @discardableResult
-    func addTestTake(seconds s: Double = 6, hz: Double = 440, shape: Double = 1.7) -> Take {
+    func addTestTake(seconds s: Double = 6, hz: Double = 440, shape: Double = 1.7, group: String? = nil) -> Take {
         let t = Take(id: nextID, rate: 48000)
+        t.group = group
         nextID += 1
         let n = Int(t.rate * s)
         t.l = [Float](repeating: 0, count: n); t.r = t.l
@@ -1350,7 +1363,7 @@ final class Recorder: ObservableObject {
             for i in s..<min(n, s + Self.block) { m = max(m, abs(t.l[i]), abs(t.r[i])) }
             return m
         }
-        takes.append(t); lastID = t.id
+        add(t); lastID = t.id
         return t
     }
 

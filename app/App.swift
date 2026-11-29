@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 28
+let VERSION = 29
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {
@@ -82,8 +82,10 @@ struct Root: View {
                     .onPreferenceChange(ContentHeight.self) { contentHeight = $0 }
                     .onChange(of: r.takes.count) { withAnimation { sv.scrollTo(r.remote == nil ? "next" : "export-row", anchor: .bottom) } }
                     .onChange(of: r.recording) { if r.recording { withAnimation { sv.scrollTo("next", anchor: .bottom) } } }
+                    .onChange(of: r.focus) { if let f = r.focus, r.dragging == nil { sv.scrollTo(f) } }
                 }
             }
+            KeyLine(r: r).padding(.horizontal, margin).padding(.bottom, 7)       // v29: the working keys, always on screen
         }
         .ignoresSafeArea(.container, edges: .top)          // the top row sits in the hidden title bar, beside the traffic lights
         .background(Ink.ground)
@@ -486,7 +488,7 @@ struct TakesPanel: View {
                         } else {
                             Text("take \(r.nextNumber)").font(.system(size: 16, weight: .bold, design: .monospaced)).foregroundStyle(Ink.text)
                         }
-                        Text(r.remote.map { "\($0) records · click a waveform: play from there / pause · Space: pause / go on" } ?? "R record · click a waveform: play from there / pause · drag a line: reorder · Space: pause / go on · A: auto gain")
+                        Text(r.remote.map { "\($0) records · click a waveform: play from there / pause" } ?? "click a waveform: play from there / pause · drag a line: reorder")
                             .font(.system(size: 10, design: .monospaced)).foregroundStyle(Ink.dim)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -512,7 +514,7 @@ struct SaveKey: View {
             .contentShape(Rectangle())
             .onTapGesture { r.save(t) }
             .axButton("Save take \(t.id)", id: "save\(t.id)", value: t.savedTo?.lastPathComponent) { r.save(t) }
-            .help(t.savedTo.map { "Saved as " + $0.path } ?? "Save take \(t.id) as a WAV file")
+            .help(t.savedTo.map { "Saved as " + $0.path + " · S" } ?? "Save take \(t.id) as a WAV file · S")
     }
 }
 
@@ -676,15 +678,13 @@ final class Delegate: NSObject, NSApplicationDelegate {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         if CommandLine.arguments.count == 1 { Updater.shared.checkAtStart() }     // v17: the app replaces itself (not in the test modes)
         Door.shared.start()          // v12: the Star API functions on 127.0.0.1:8869
-        // R records, Space plays; with ⌘ the menus keep their keys
+        // v29: the whole list by keyboard (app/Groups.swift). Only keys of the main window with no panel or text field open:
+        // in the save panel letters and Delete stay the panel's.
         keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            if !e.modifierFlags.intersection([.command, .control, .option]).isEmpty { return e }
-            switch e.charactersIgnoringModifiers?.lowercased() {
-            case " ": REC.toggleLast(); return nil
-            case "r": REC.toggleRecord(); return nil
-            case "a": REC.toggleAutoGain(); return nil
-            default: return e
-            }
+            guard let w = e.window, w.title.hasPrefix("Sound Recorder"), w.attachedSheet == nil, !(w is NSPanel), !(w.firstResponder is NSText) else { return e }
+            let f = e.modifierFlags
+            return REC.keyDown(code: e.keyCode, chars: e.charactersIgnoringModifiers?.lowercased() ?? "",
+                               shift: f.contains(.shift), option: f.contains(.option), command: f.contains(.command), control: f.contains(.control)) ? nil : e
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }   // v20: the window X quits
@@ -812,6 +812,13 @@ enum Main {
         if CommandLine.arguments.contains("--collapsed") { r.collapseAll() }
         if CommandLine.arguments.contains("--mixed") { r.takes[0].collapsed = true; r.barAt = 2 }
         if CommandLine.arguments.contains("--remote") { r.remote = "Teleprompter" }
+        if CommandLine.arguments.contains("--groups") {
+            r.takes = []
+            r.addTestTake(seconds: 4, group: "EP00_S1"); r.addTestTake(seconds: 5, hz: 300, shape: 2.2, group: "EP00_S1")
+            r.addTestTake(seconds: 4.6, hz: 360, shape: 1.3, group: "EP00_S1"); r.addTestTake(seconds: 3, hz: 500, group: "EP00_S2")
+            r.addTestTake(seconds: 3.5, hz: 250)
+            r.takes[4].collapsed = true; r.focus = "g-EP00_S1"
+        }
         r.takes.forEach { r.measure($0) }
         if CommandLine.arguments.contains("--normalized") { r.normalize(r.takes[1]) }
         r.pose(playing: 2, at: 0.42, inDB: (-21, -24), outDB: (-13, -15), gain: .adjusting, boost: 2.51)

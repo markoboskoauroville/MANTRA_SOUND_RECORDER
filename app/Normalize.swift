@@ -82,7 +82,7 @@ extension Take {
     /// the same sound in a take of its own (for writing on another thread)
     func copy() -> Take {
         let t = Take(id: id, rate: rate, bits: bits)
-        t.mono = mono; t.l = l; t.r = r; t.peaks = peaks; t.normalized = normalized
+        t.mono = mono; t.l = l; t.r = r; t.peaks = peaks; t.normalized = normalized; t.group = group; t.takeNo = takeNo
         return t
     }
 }
@@ -94,6 +94,7 @@ extension Recorder {
     /// Another take that plays is stopped. `again` (⌘-click) moves the playing take there without pausing.
     func clickWave(_ t: Take, _ fraction: Double, again: Bool = false) {
         guard t.frames > 1 else { return }
+        focus = key(t)
         if playingID == t.id && !again { pause(); objectWillChange.send(); return }
         pause(restart: false)
         t.cursor = min((min(max(fraction, 0), 1) * Double(t.frames)).rounded(.down), Double(max(0, t.frames - 3)))
@@ -198,12 +199,12 @@ struct NormalizeRow: View {
             key(t.normalized ? "NORMALIZED -1.0 dB" : "NORMALIZE", ink: t.normalized ? Ink.green : Ink.text)
                 .onTapGesture { r.normalize(t) }
                 .axButton(t.normalized ? "Take \(t.id) is normalized" : "Normalize take \(t.id)", id: "normalize\(t.id)", value: t.normalized ? "normalized" : "original") { r.normalize(t) }
-                .help("Set this take's loudest sample to -1.0 dBFS")
+                .help("Set this take's loudest sample to -1.0 dBFS · N")
             if t.normalized {
                 key("UNDO", ink: Ink.amber)
                     .onTapGesture { r.undoNormalize(t) }
                     .axButton("Undo normalize of take \(t.id)", id: "unnormalize\(t.id)") { r.undoNormalize(t) }
-                    .help("The take exactly as it was")
+                    .help("The take exactly as it was · ⇧N")
             }
             if let n = t.note { Text(n).font(.system(size: 10, design: .monospaced)).foregroundStyle(Ink.amber).lineLimit(2) }
             Spacer()

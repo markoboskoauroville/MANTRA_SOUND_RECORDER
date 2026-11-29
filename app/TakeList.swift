@@ -6,15 +6,16 @@
 import SwiftUI
 import AppKit
 
-/// a line of the list: a take, or the export bar (it exports every take above it)
+/// a line of the list: a row (a take, or a group of takes), or the export bar (it exports every row above it)
 enum TakeLine: Identifiable {
-    case take(Take), bar
-    var id: String { switch self { case .take(let t): return "t\(t.id)"; case .bar: return "bar" } }
+    case row(TakeGroup), bar
+    var id: String { switch self { case .row(let g): return g.key; case .bar: return "bar" } }
 }
 
 struct RemovedTake {
     let take: Take
-    let index: Int
+    let index: Int          // its row
+    let member: Int         // its place among the row's takes
     let aboveBar: Bool
 }
 
@@ -34,25 +35,27 @@ enum Keep {
 }
 
 extension Recorder {
-    /// how many takes stand above the export bar: those it exports. The bar at the bottom follows new takes.
-    var barCount: Int { min(max(barAt ?? takes.count, 0), takes.count) }
-    var toExport: [Take] { Array(takes.prefix(barCount)) }
+    /// how many rows stand above the export bar: those it exports. The bar at the bottom follows new rows.
+    var barCount: Int { min(max(barAt ?? rows.count, 0), rows.count) }
+    /// the chosen take of every row above the bar
+    var toExport: [Take] { rows.prefix(barCount).map { shown($0) } }
     var lines: [TakeLine] {
         guard !takes.isEmpty else { return [] }
-        var a = takes.map { TakeLine.take($0) }
+        var a = rows.map { TakeLine.row($0) }
         a.insert(.bar, at: barCount)
         return a
     }
 
-    /// a line (a take "t3", or "bar") to a new place in the list
+    /// a line (a row "t3" or "g-<group>", or "bar") to a new place in the list
     func moveLine(_ id: String, to index: Int) {
         var a = lines
         guard let from = a.firstIndex(where: { $0.id == id }) else { return }
         let item = a.remove(at: from)
         a.insert(item, at: min(max(index, 0), a.count))
         let bar = a.firstIndex { $0.id == "bar" } ?? a.count - 1
-        takes = a.compactMap { if case .take(let t) = $0 { return t } else { return nil } }
-        barAt = bar >= takes.count ? nil : bar
+        let count = a.count - 1
+        takes = a.flatMap { line -> [Take] in if case .row(let g) = line { return g.takes } else { return [] } }
+        barAt = bar >= count ? nil : bar
     }
 
     /// one line up or down (the grips' Accessibility actions)
@@ -74,34 +77,48 @@ extension Recorder {
         }
     }
 
-    /// the X: out of the list at once, written to "Removed takes", Undo puts it back
+    /// the X: this one take out of the list at once (in a group only it, never the others), written to "Removed takes",
+    /// Undo puts it back
     func remove(_ t: Take) {
-        guard let i = takes.firstIndex(where: { $0.id == t.id }) else { return }
+        let before = rows
+        guard let ri = before.firstIndex(where: { $0.takes.contains { $0.id == t.id } }),
+              let mi = before[ri].takes.firstIndex(where: { $0.id == t.id }), let i = takes.firstIndex(where: { $0.id == t.id }) else { return }
         if playingID == t.id { pause() }
-        let above = i < barCount
-        if let b = barAt, above { barAt = b - 1 }
+        let row = before[ri], wasShown = shown(row).id == t.id
+        let above = ri < barCount
         takes.remove(at: i)
-        if let b = barAt, b >= takes.count { barAt = nil }                    // nothing under it: the bar is at the bottom
+        if row.takes.count == 1 {
+            if let b = barAt, above { barAt = b - 1 }
+            if let g = t.group { chosen[g] = nil }
+            let now = rows
+            if focus == row.key { focus = now.isEmpty ? nil : now[min(ri, now.count - 1)].key }
+        } else if wasShown, let g = t.group {
+            chosen[g] = row.takes[mi > 0 ? mi - 1 : 1].id
+        }
+        if takes.isEmpty { barAt = nil }
+        if let b = barAt, b >= rows.count { barAt = nil }                     // nothing under it: the bar is at the bottom
         if lastID == t.id { lastID = takes.last?.id }
-        let gone = RemovedTake(take: t, index: i, aboveBar: above)
+        let gone = RemovedTake(take: t, index: ri, member: mi, aboveBar: above)
         removed.append(gone)
-        let url = Keep.free("Removed takes", "Take \(t.id) - \(Keep.stamp(t.made))")
+        let what = "Take \(t.id)" + (t.group.map { " \($0.replacingOccurrences(of: "/", with: "-")) take \(t.takeNo ?? 0)" } ?? "")
+        let url = Keep.free("Removed takes", "\(what) - \(Keep.stamp(t.made))")
         FileManager.default.createFile(atPath: url.path, contents: nil)       // the name is taken at once
         let now = t.copy()                                                    // written from copies: UNDO may change the take
-        var before: Take?, beforeURL: URL?
+        var original: Take?, second: URL?
         if let o = t.original {                                               // v27: a normalised take keeps its original too
-            let b = t.copy(); b.l = o.l; b.r = o.r; before = b
-            beforeURL = Keep.free("Removed takes", "Take \(t.id) - \(Keep.stamp(t.made)) (original)")
-            FileManager.default.createFile(atPath: beforeURL!.path, contents: nil)
+            let b = t.copy(); b.l = o.l; b.r = o.r; original = b
+            second = Keep.free("Removed takes", "\(what) - \(Keep.stamp(t.made)) (original)")
+            FileManager.default.createFile(atPath: second!.path, contents: nil)
         }
+        let originalCopy = original, secondURL = second
         Keep.queue.async { [weak self] in
             do {
                 try Recorder.writeWAV(now, to: url)
-                if let b = before, let u = beforeURL { try Recorder.writeWAV(b, to: u) }
+                if let b = originalCopy, let u = secondURL { try Recorder.writeWAV(b, to: u) }
             }
             catch {
                 try? FileManager.default.removeItem(at: url)
-                if let u = beforeURL { try? FileManager.default.removeItem(at: u) }
+                if let u = secondURL { try? FileManager.default.removeItem(at: u) }
                 DispatchQueue.main.async {                                    // not on the disk: back into the list
                     guard let self = self, self.removed.contains(where: { $0.take.id == t.id }) else { return }
                     self.putBack(t.id)
@@ -116,18 +133,32 @@ extension Recorder {
     private func putBack(_ id: Int) {
         guard let k = removed.lastIndex(where: { $0.take.id == id }) else { return }
         let r = removed.remove(at: k)
-        let i = min(r.index, takes.count)
-        let wasAtBottom = barAt == nil
-        let bar = barCount
-        takes.insert(r.take, at: i)
-        if !wasAtBottom { barAt = (r.aboveBar || i < bar) ? bar + 1 : bar }
-        else if !r.aboveBar { barAt = min(bar, i) }
-        if let b = barAt, b >= takes.count { barAt = nil }
+        let t = r.take
+        if let g = t.group, let first = takes.firstIndex(where: { $0.group == g }) {      // its row is still there
+            takes.insert(t, at: first + min(r.member, takes.filter { $0.group == g }.count))
+        } else {
+            let now = rows
+            let i = min(r.index, now.count)
+            let wasAtBottom = barAt == nil
+            let bar = barCount
+            takes.insert(t, at: now.prefix(i).reduce(0) { $0 + $1.takes.count })
+            if !wasAtBottom { barAt = (r.aboveBar || i < bar) ? bar + 1 : bar }
+            else if !r.aboveBar { barAt = min(bar, i) }
+            if let b = barAt, b >= rows.count { barAt = nil }
+        }
+        if let g = t.group { chosen[g] = t.id }
+        focus = key(t)
     }
 
     // ------------------------------------------------------------ collapsing
     var allCollapsed: Bool { !takes.isEmpty && takes.allSatisfy { $0.collapsed } }
-    func toggleCollapse(_ t: Take) { t.collapsed.toggle(); objectWillChange.send() }
+    /// a row folds as a whole
+    func toggleCollapse(_ t: Take) {
+        let to = !t.collapsed, k = key(t)
+        takes.filter { key($0) == k }.forEach { $0.collapsed = to }
+        t.collapsed = to
+        objectWillChange.send()
+    }
     func collapseAll() {
         let to = !allCollapsed
         takes.forEach { $0.collapsed = to }
@@ -146,25 +177,28 @@ struct TakeList: View {
     @ObservedObject var r: Recorder
     @State private var frames: [String: CGRect] = [:]
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(r.lines) { line in
                 Group {
                     switch line {
-                    case .take(let t): TakeRow(r: r, t: t, drag: drag(line.id))
+                    case .row(let g): TakeRow(r: r, t: r.shown(g), group: g, drag: drag(line.id))
                     case .bar: ExportBar(r: r, drag: drag(line.id))
                     }
                 }
                 .opacity(r.dragging == line.id ? 0.6 : 1)
+                .padding(3)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(r.focus == line.id ? Ink.amber : Color.clear, lineWidth: 1.5))   // v29: the keyboard's focus
                 .background(GeometryReader { g in Color.clear.preference(key: LineFrames.self, value: [line.id: g.frame(in: .named("takes"))]) })
             }
             if let gone = r.removed.last {
                 HStack(spacing: 10) {
-                    Text("Take \(gone.take.id) removed (kept in Music, Sound Recorder (Mantra), Removed takes)")
+                    Text("\(gone.take.group.map { "\($0) take \(gone.take.takeNo ?? gone.take.id)" } ?? "Take \(gone.take.id)") removed (kept in Music, Sound Recorder (Mantra), Removed takes)")
                         .font(.system(size: 11)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Text("UNDO").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Ink.amber)
                         .contentShape(Rectangle()).onTapGesture { r.undoRemove() }
                         .axButton("Undo remove take \(gone.take.id)", id: "undo") { r.undoRemove() }
+                        .help("Bring it back · ⌘Z")
                 }
             }
         }
@@ -195,7 +229,7 @@ struct Grip: View {
             .accessibilityLabel(label).accessibilityIdentifier(id)
             .accessibilityAction(named: "Move up") { drag.up() }
             .accessibilityAction(named: "Move down") { drag.down() }
-            .help("Drag up or down to reorder")
+            .help("Drag up or down to reorder · ⌥↑↓")
     }
 }
 
@@ -209,15 +243,20 @@ struct LineKey: View {
             .frame(width: 22, height: 20).background(RoundedRectangle(cornerRadius: 5).fill(Ink.tile))
             .contentShape(Rectangle()).onTapGesture { action() }
             .axButton(label, id: id, value: value, action)
-            .help(label)
+            .help(id.hasPrefix("remove") ? label + " · ⌫" : (id.hasPrefix("collapse") ? label + " · C" : (id.hasPrefix("take") ? label + " · Space" : label)))
     }
 }
 
 /// a take: one line (grip, fold, number, time, X) and, unfolded, its waveform, which is the play key
 struct TakeRow: View {
     @ObservedObject var r: Recorder
-    let t: Take
+    let t: Take                         // the row's chosen take
+    let group: TakeGroup
     let drag: LineDrag
+    func label(_ x: Take) -> String {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        return "take \(x.takeNo ?? x.id) · \(clock(x.seconds)) · \(f.string(from: x.made))"
+    }
     var body: some View {
         let on = r.playingID == t.id
         let state = "\(on ? "playing" : "paused") \(clock(t.position)) of \(clock(t.seconds))"
@@ -229,12 +268,23 @@ struct TakeRow: View {
                 if t.collapsed {
                     LineKey(icon: on ? "pause.fill" : "play.fill", label: "Take \(t.id)", id: "take\(t.id)", value: state) { r.toggle(t) }
                 }
-                Text("\(t.id)").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(on ? Ink.green : Ink.text)
+                if let name = group.name {
+                    Text(name).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(on ? Ink.green : Ink.text).lineLimit(1)
+                    Picker("", selection: Binding(get: { t.id }, set: { id in if let x = group.takes.first(where: { $0.id == id }) { r.choose(x); r.focus = group.key } })) {
+                        ForEach(group.takes, id: \.id) { x in Text(label(x)).tag(x.id) }
+                    }
+                    .labelsHidden().pickerStyle(.menu).frame(width: 230)
+                    .accessibilityLabel("Takes of \(name)").accessibilityIdentifier("group-\(name)")
+                    Text("\(group.takes.count) take\(group.takes.count == 1 ? "" : "s")").font(.system(size: 11)).foregroundStyle(Ink.dim).lineLimit(1)
+                } else {
+                    Text("\(t.id)").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(on ? Ink.green : Ink.text)
+                }
                 if on && !t.collapsed { Image(systemName: "play.fill").font(.system(size: 9)).foregroundStyle(Ink.green) }
                 Spacer()
                 Text("\(clock(t.position)) / \(clock(t.seconds))").font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.dim)
                 if t.collapsed { SaveKey(r: r, t: t) }
-                LineKey(icon: "xmark", label: "Remove take \(t.id)", id: "remove\(t.id)") { r.remove(t) }
+                LineKey(icon: "xmark", label: group.takes.count > 1 ? "Remove the chosen take only (take \(t.takeNo ?? t.id) of \(group.name ?? ""))" : "Remove take \(t.id)",
+                        id: "remove\(t.id)") { r.remove(t) }
             }
             .frame(height: 24)
             .contentShape(Rectangle())

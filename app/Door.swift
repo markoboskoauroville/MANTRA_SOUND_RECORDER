@@ -25,7 +25,7 @@ final class Door {
     var busy: Bool { (getJob()["state"] as? String) == "recording" }
     func cancelJob() { session?.cancel = true }
     /// v24: the calls that say the remote controller is alive (the Chrome extension's chrome.* polls are not)
-    private static let signs: Set<String> = ["remote.on", "record.input", "record.app", "record.suno", "record.status", "record.stop", "takes.export"]
+    private static let signs: Set<String> = ["remote.on", "record.input", "record.app", "record.suno", "record.status", "record.stop", "takes.export", "takes.select", "takes.list"]
     // v13: the Chrome channel (commands for the extension, its replies, its last heartbeat)
     private var cq: [[String: Any]] = []
     private var results: [String: [String: Any]] = [:]
@@ -41,14 +41,16 @@ final class Door {
         let dir = NSHomeDirectory() + "/.config/star-fns"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let reg: [String: Any] = ["app": "Sound Recorder (Mantra)", "port": Int(Door.port),
-            "functions": ["record.app": "{bundle, out, gain_db?, seconds?, hold_voice?} record one app's sound (process tap, or ScreenCaptureKit for Firefox); stops at seconds or record.stop",
+            "functions": ["record.app": "{bundle, out, gain_db?, seconds?, hold_voice?, group?, take?} record one app's sound (process tap, or ScreenCaptureKit for Firefox); stops at seconds or record.stop",
                           "record.suno": "{out, url?} record the song playing in Suno in Firefox, from its start to its end, one WAV; returns at once, see record.status",
-                          "record.input": "{device, out, seconds?, hold_voice? (default true)} (v20) one take from an input device chosen by a part of its name; the input chosen before comes back afterwards",
+                          "record.input": "{device, out, seconds?, hold_voice? (default true), group?, take? (v29: takes of one group are one row)} (v20) one take from an input device chosen by a part of its name; the input chosen before comes back afterwards",
                           "record.status": "{} recording?, elapsed, left, title, duration, file, last result, remote (v24), controller",
                           "remote.on": "{controller, bundle?, device?} (v24) remote mode: compact window, local record off, his input comes back at the end; ends by remote.off, the controller quitting, or 60 s without a record.* / takes.export / remote.on call",
                           "remote.off": "{} (v24) ends remote mode",
                           "takes.export": "{paths, out, gap_ms?} (v24) joins WAV files in order, bytes unchanged; same rate/channels/format required; out must not exist. v27: a take in the list normalised since its file was written is exported as it is now (reply from_app), the file untouched",
-                          "record.stop": "{} stop and save the take now", "permissions": "{} granted / missing permissions",
+                          "record.stop": "{} stop and save the take now",
+                          "takes.select": "{group, take} (v29) the take of a group the window shows, plays and exports",
+                          "takes.list": "{group?} (v29) the takes in the list in order: id, group, take, seconds, selected, normalized, files; export: the ids EXPORT would join", "permissions": "{} granted / missing permissions",
                           "chrome.send": "{cmd, args} a command for the Chrome Suno Controller extension (state, list, open, play, pause, record, create); returns id",
                           "chrome.result": "{id} the extension's answer, or pending",
                           "chrome.state": "{} the extension's last heartbeat (page, player) and its age",
@@ -112,6 +114,26 @@ final class Door {
         case "remote.off":
             main { REC.remoteOff() }
             return ["ok": true, "remote": false]
+        case "takes.select":
+            guard let g = a["group"] as? String, let n = (a["take"] as? NSNumber)?.intValue else { return ["ok": false, "message": "group (string) and take (whole number) are required"] }
+            return main { () -> [String: Any] in
+                guard let t = REC.select(group: g, number: n) else { return ["ok": false, "message": "no take \(n) of group \(g) in the list"] }
+                return ["ok": true, "group": g, "take": n, "id": t.id, "takes": REC.takes.filter { $0.group == g }.count, "seconds": (t.seconds * 100).rounded() / 100]
+            }
+        case "takes.list":
+            let only = a["group"] as? String
+            return main { () -> [String: Any] in
+                let list: [[String: Any]] = REC.rows.flatMap { row -> [[String: Any]] in
+                    let chosenID = REC.shown(row).id
+                    return row.takes.filter { only == nil || $0.group == only }.map { t -> [String: Any] in
+                        var d: [String: Any] = ["id": t.id, "seconds": (t.seconds * 100).rounded() / 100, "selected": t.id == chosenID,
+                                                "normalized": t.normalized, "files": t.disk.keys.sorted()]
+                        if let g = t.group { d["group"] = g; d["take"] = t.takeNo ?? t.id }
+                        return d
+                    }
+                }
+                return ["ok": true, "takes": list, "export": REC.toExport.map { $0.id }]
+            }
         case "takes.export":
             guard let paths = a["paths"] as? [String], !paths.isEmpty else { return ["ok": false, "message": "paths (WAV files, in order) is required"] }
             guard let out = a["out"] as? String, !out.isEmpty else { return ["ok": false, "message": "out (file path) is required"] }
@@ -179,6 +201,11 @@ final class Door {
             let secs = a["seconds"] as? Double
             let song = a["url"] as? String
             let trim = (a["trim"] as? Bool) ?? false
+            let tag = TakeTag(a)                                  // v29: group and take, for record.input and record.app
+            if fn != "record.suno" {
+                main { REC.nextTag = tag }
+                if let g = tag.group { setJob("group", g); if let n = tag.number { setJob("take", n) } }
+            }
             DispatchQueue.global().async {
                 var take: Take?
                 if fn == "record.suno" {
@@ -195,6 +222,7 @@ final class Door {
                     take = sess.recordApp(bundle: bundle, seconds: secs)
                     if holdVoice { RecordingFlag.set(false) }
                 }
+                self.main { REC.nextTag = nil }                    // a take that never started leaves no tag behind
                 if trim, let t0 = take { take = Door.trimmed(t0) }
                 guard let t = take else {
                     self.setJob("state", "failed"); self.setJob("error", sess.failure ?? self.main { REC.error ?? REC.appNote ?? "no take" })
@@ -205,6 +233,8 @@ final class Door {
                     self.main { REC.noteDiskFile(t, url) }
                     var peak: Float = 0
                     for i in 0..<t.frames { peak = max(peak, abs(t.l[i]), abs(t.r[i])) }
+                    if let g = t.group { self.setJob("group", g); self.setJob("take", t.takeNo ?? t.id) }
+                    self.setJob("id", t.id)
                     self.setJob("state", "done"); self.setJob("seconds", (t.seconds * 100).rounded() / 100)
                     self.setJob("peak_dbfs", (20 * log10(Double(max(peak, 0.00001))) * 10).rounded() / 10)
                     self.setJob("suno_duration", sess.lastDuration)
@@ -212,7 +242,7 @@ final class Door {
             }
             return ["ok": true, "message": "recording started; poll record.status", "file": url.path]
         default:
-            return ["ok": false, "message": "functions: record.app record.suno record.input record.status record.stop remote.on remote.off takes.export permissions chrome.send chrome.result chrome.state chrome.poll chrome.reply"]
+            return ["ok": false, "message": "functions: record.app record.suno record.input record.status record.stop remote.on remote.off takes.export takes.select takes.list permissions chrome.send chrome.result chrome.state chrome.poll chrome.reply"]
         }
     }
 }
