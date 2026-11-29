@@ -18,6 +18,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: SIGN=- NO_INSTALL=1 ./build.sh
+      - name: Test (generated takes, bit by bit; muted)
+        timeout-minutes: 5
+        run: '"build/$APP.app/Contents/MacOS/MantraSoundRecorder" --list-test "$RUNNER_TEMP/list"'
       - name: Pack
         run: cd build && ditto -c -k --keepParent "$APP.app" app.zip
       - name: Release (Latest)

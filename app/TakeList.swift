@@ -87,10 +87,21 @@ extension Recorder {
         removed.append(gone)
         let url = Keep.free("Removed takes", "Take \(t.id) - \(Keep.stamp(t.made))")
         FileManager.default.createFile(atPath: url.path, contents: nil)       // the name is taken at once
+        let now = t.copy()                                                    // written from copies: UNDO may change the take
+        var before: Take?, beforeURL: URL?
+        if let o = t.original {                                               // v27: a normalised take keeps its original too
+            let b = t.copy(); b.l = o.l; b.r = o.r; before = b
+            beforeURL = Keep.free("Removed takes", "Take \(t.id) - \(Keep.stamp(t.made)) (original)")
+            FileManager.default.createFile(atPath: beforeURL!.path, contents: nil)
+        }
         Keep.queue.async { [weak self] in
-            do { try Recorder.writeWAV(t, to: url) }
+            do {
+                try Recorder.writeWAV(now, to: url)
+                if let b = before, let u = beforeURL { try Recorder.writeWAV(b, to: u) }
+            }
             catch {
                 try? FileManager.default.removeItem(at: url)
+                if let u = beforeURL { try? FileManager.default.removeItem(at: u) }
                 DispatchQueue.main.async {                                    // not on the disk: back into the list
                     guard let self = self, self.removed.contains(where: { $0.take.id == t.id }) else { return }
                     self.putBack(t.id)
@@ -235,12 +246,13 @@ struct TakeRow: View {
                         .contentShape(Rectangle())
                         .axButton("Take \(t.id)", id: "take\(t.id)", value: state) { r.toggle(t) }
                         .gesture(DragGesture(minimumDistance: 0).onEnded { v in
-                            if NSEvent.modifierFlags.contains(.command) { r.jump(t, Double(v.location.x / max(1, g.size.width))) }
-                            else { r.toggle(t) }
+                            guard hypot(v.translation.width, v.translation.height) < 6 else { return }     // a drag is not a click
+                            r.clickWave(t, Double(v.startLocation.x / max(1, g.size.width)), again: NSEvent.modifierFlags.contains(.command))
                         })
                         .overlay(alignment: .topTrailing) { SaveKey(r: r, t: t).padding(6) }
                 }
                 .frame(height: 74)
+                NormalizeRow(r: r, t: t)
             }
         }
     }

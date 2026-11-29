@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 26
+let VERSION = 27
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {
@@ -486,7 +486,7 @@ struct TakesPanel: View {
                         } else {
                             Text("take \(r.nextNumber)").font(.system(size: 16, weight: .bold, design: .monospaced)).foregroundStyle(Ink.text)
                         }
-                        Text(r.remote.map { "\($0) records · click a take: play / pause · ⌘-click: jump · Space: the last" } ?? "R record · click a take: play / pause · ⌘-click: jump · drag a line: reorder · Space: the last · A: auto gain")
+                        Text(r.remote.map { "\($0) records · click a waveform: play from there / pause · Space: pause / go on" } ?? "R record · click a waveform: play from there / pause · drag a line: reorder · Space: pause / go on · A: auto gain")
                             .font(.system(size: 10, design: .monospaced)).foregroundStyle(Ink.dim)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -503,7 +503,7 @@ struct SaveKey: View {
     @ObservedObject var r: Recorder
     let t: Take
     var body: some View {
-        let saved = t.savedTo != nil
+        let saved = t.savedTo != nil && t.savedNormalized == t.normalized
         Text(saved ? "SAVED" : "SAVE")
             .font(.system(size: 11, weight: .bold, design: .monospaced))
             .foregroundStyle(saved ? Ink.green : Ink.text)
@@ -812,6 +812,8 @@ enum Main {
         if CommandLine.arguments.contains("--collapsed") { r.collapseAll() }
         if CommandLine.arguments.contains("--mixed") { r.takes[0].collapsed = true; r.barAt = 2 }
         if CommandLine.arguments.contains("--remote") { r.remote = "Teleprompter" }
+        r.takes.forEach { r.measure($0) }
+        if CommandLine.arguments.contains("--normalized") { r.normalize(r.takes[1]) }
         r.pose(playing: 2, at: 0.42, inDB: (-21, -24), outDB: (-13, -15), gain: .adjusting, boost: 2.51)
         let v = NSHostingView(rootView: Root(r: r))
         v.frame = NSRect(x: 0, y: 0, width: w, height: h)

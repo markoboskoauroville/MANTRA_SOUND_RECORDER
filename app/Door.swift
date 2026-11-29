@@ -47,7 +47,7 @@ final class Door {
                           "record.status": "{} recording?, elapsed, left, title, duration, file, last result, remote (v24), controller",
                           "remote.on": "{controller, bundle?, device?} (v24) remote mode: compact window, local record off, his input comes back at the end; ends by remote.off, the controller quitting, or 60 s without a record.* / takes.export / remote.on call",
                           "remote.off": "{} (v24) ends remote mode",
-                          "takes.export": "{paths, out, gap_ms?} (v24) joins WAV files in order, bytes unchanged; same rate/channels/format required; out must not exist",
+                          "takes.export": "{paths, out, gap_ms?} (v24) joins WAV files in order, bytes unchanged; same rate/channels/format required; out must not exist. v27: a take in the list normalised since its file was written is exported as it is now (reply from_app), the file untouched",
                           "record.stop": "{} stop and save the take now", "permissions": "{} granted / missing permissions",
                           "chrome.send": "{cmd, args} a command for the Chrome Suno Controller extension (state, list, open, play, pause, record, create); returns id",
                           "chrome.result": "{id} the extension's answer, or pending",
@@ -116,7 +116,9 @@ final class Door {
             guard let paths = a["paths"] as? [String], !paths.isEmpty else { return ["ok": false, "message": "paths (WAV files, in order) is required"] }
             guard let out = a["out"] as? String, !out.isEmpty else { return ["ok": false, "message": "out (file path) is required"] }
             if a["gap_ms"] != nil && !(a["gap_ms"] is NSNumber) { return ["ok": false, "message": "gap_ms must be a whole number"] }
-            return Stitch.wav(paths.map { expand($0) }, to: expand(out), gapMs: (a["gap_ms"] as? NSNumber)?.intValue ?? 0)
+            let files = paths.map { expand($0) }
+            let changed = main { REC.changedTakes(for: files) }           // v27: a take normalised since its file was written
+            return Stitch.wav(files, replacing: changed, to: expand(out), gapMs: (a["gap_ms"] as? NSNumber)?.intValue ?? 0)
         case "permissions":
             var granted: [String] = [], missing: [String] = []
             for p in ["Screen Recording", "Microphone"] { (Permissions.allowed(p) ? { granted.append(p) } : { missing.append(p) })() }
@@ -200,6 +202,7 @@ final class Door {
                     try? FileManager.default.removeItem(at: url); return }
                 do {
                     try Recorder.writeWAV(t, to: url)
+                    self.main { REC.noteDiskFile(t, url) }
                     var peak: Float = 0
                     for i in 0..<t.frames { peak = max(peak, abs(t.l[i]), abs(t.r[i])) }
                     self.setJob("state", "done"); self.setJob("seconds", (t.seconds * 100).rounded() / 100)
@@ -224,6 +227,7 @@ extension Door {
         let pad = Int(t.rate * 0.05)
         let s = max(0, a - pad), e = min(n, b + 1 + pad)
         t.l = Array(t.l[s..<e]); t.r = Array(t.r[s..<e])
+        t.peaks = Level.peaks(t.l, t.r)          // v27: the waveform (and a click on it) matches the trimmed sound
         return t
     }
 }

@@ -150,7 +150,7 @@ extension Recorder {
     }
 
     /// which takes, in which order, would be exported now
-    var exportKey: String { toExport.map { "\($0.id):\($0.frames)" }.joined(separator: ",") }
+    var exportKey: String { toExport.map { "\($0.id):\($0.frames)\($0.normalized ? "n" : "")" }.joined(separator: ",") }
 
     /// the file the dragged icon carries: written into "Exports" (it stays there: an app may only keep its path), the same
     /// one again while the takes above the bar have not changed

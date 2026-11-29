@@ -65,7 +65,129 @@ enum ListTest {
         let mono = r.addTestTake(seconds: 1); mono.mono = true
         r.moveLine("bar", to: 99)
         check("takes of different format are refused: \(r.exportRefusal ?? "-")", r.exportRefusal != nil)
+        takeTests(dir, check)
         print(good ? "ALL PASSED" : "SOMETHING FAILED")
         return good
+    }
+}
+
+extension ListTest {
+    /// v27: the click on a waveform and NORMALIZE, bit by bit. Muted: nothing is played.
+    static func takeTests(_ dir: URL, _ check: (String, Bool) -> Void) {
+        Keep.root = dir.appendingPathComponent("v27")
+        try? FileManager.default.createDirectory(at: Keep.root, withIntermediateDirectories: true)
+        let r = Recorder(live: false)
+        r.muted = true
+        func bits(_ a: [Float]) -> [UInt32] { a.map { $0.bitPattern } }
+        func samples(_ u: URL) -> [Float] {
+            guard let f = try? AVAudioFile(forReading: u), let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(max(1, f.length))),
+                  (try? f.read(into: b)) != nil, let p = b.floatChannelData?[0] else { return [] }
+            return Array(UnsafeBufferPointer(start: p, count: Int(b.frameLength)))
+        }
+        func bytes(_ u: URL) -> Data { (try? Data(contentsOf: u)) ?? Data() }
+        let a = r.addTestTake(seconds: 2), b = r.addTestTake(seconds: 2, hz: 330)
+        let n = Double(a.frames)
+        r.clickWave(a, 0.5)
+        check("click: plays from the clicked point (\(a.cursor))", r.playingID == a.id && a.cursor == (n * 0.5).rounded(.down))
+        r.clickWave(a, 0.9)
+        check("second click: pauses", r.playingID == nil)
+        r.clickWave(a, 0.2)
+        check("third click: from the new point, not the old one (\(a.cursor))", r.playingID == a.id && a.cursor == (n * 0.2).rounded(.down))
+        r.clickWave(b, 0.75)
+        check("click on another take: it plays from there, the first stops", r.playingID == b.id && b.cursor == (Double(b.frames) * 0.75).rounded(.down))
+        r.clickWave(b, 0.1, again: true)
+        check("command-click moves the playing take", r.playingID == b.id && b.cursor == (Double(b.frames) * 0.1).rounded(.down))
+        r.toggleLast()
+        check("Space pauses", r.playingID == nil)
+        r.toggleLast()
+        check("Space goes on from there", r.playingID == b.id && b.cursor == (Double(b.frames) * 0.1).rounded(.down))
+        r.pause()
+        r.clickWave(a, 1.0)
+        check("click at the very end stays at the end, not the start", r.playingID == a.id && a.cursor == n - 3)
+        r.pause()
+        let al = bits(a.l), ar = bits(a.r), ap = bits(a.peaks)
+        let before = Level.samplePeak(a.l, a.r), g = Level.target / before, was = a.l, wasR = a.r
+        r.normalize(a)
+        let after = Level.samplePeak(a.l, a.r)
+        check("normalize up: peak \(Level.db(after)) dBFS", abs(Level.db(after) + 1) < 0.00001 && after <= Level.target && g > 1)
+        let top = Level.target
+        check("one gain on every sample of both channels, bit for bit", bits(a.l) == bits(was.map { min(max($0 * g, -top), top) }) && bits(a.r) == bits(wasR.map { min(max($0 * g, -top), top) }))
+        check("waveform and peak values refreshed", a.peaks == Level.peaks(a.l, a.r) && a.samplePeak == after && (a.truePeak ?? 0) >= after && a.normalized)
+        let once = bits(a.l)
+        r.normalize(a)
+        check("a second press changes nothing", bits(a.l) == once)
+        r.undoNormalize(a)
+        check("undo: the exact original samples", bits(a.l) == al && bits(a.r) == ar && bits(a.peaks) == ap && !a.normalized && a.original == nil)
+        let loud = r.addTestTake(seconds: 1)
+        loud.l = loud.l.map { $0 * 6 }; loud.r = loud.r.map { $0 * 6 }                       // over full scale, as a float take may be
+        let hot = bits(loud.l)
+        r.normalize(loud)
+        check("normalize down from over 0 dBFS, nothing above -1", abs(Level.db(Level.samplePeak(loud.l, loud.r)) + 1) < 0.00001 && !loud.l.contains { abs($0) > Level.target })
+        r.undoNormalize(loud)
+        check("undo of the loud take is exact", bits(loud.l) == hot)
+        let quiet = r.addTestTake(seconds: 1)
+        quiet.l = quiet.l.map { $0 * 0.0002 }; quiet.r = quiet.r.map { $0 * 0.0002 }          // about -86 dBFS
+        let q = bits(quiet.l)
+        r.normalize(quiet)
+        check("a silent take is left alone and says so: \(quiet.note ?? "-")", bits(quiet.l) == q && !quiet.normalized && quiet.note != nil)
+        quiet.l = quiet.l.map { _ in 0 }; quiet.r = quiet.l
+        r.normalize(quiet)
+        check("digital zero: nothing, no division", !quiet.normalized && quiet.l.allSatisfy { $0 == 0 })
+        // true peak: a quarter-rate sine caught at 45 degrees: samples 3 dB under the wave
+        let sine: [Float] = (0..<4800).map { i -> Float in
+            let fade = min(1.0, Double(i) / 400, Double(4799 - i) / 400)             // no hard start: it would overshoot by itself
+            return Float(0.5 * fade * sin(Double.pi / 2 * Double(i) + Double.pi / 4))
+        }
+        let tp = Level.truePeak(sine), sp = Level.samplePeak(sine, sine)
+        check("true peak \(Level.db(tp)) dBTP where the sample peak is \(Level.db(sp)) dBFS", abs(Level.db(tp) - Level.db(0.5)) < 0.25 && Level.db(sp) < Level.db(0.5) - 2.9)
+        // files: written in each format after normalising
+        for depth in [16, 24, 32] {
+            let t = Take(id: 90 + depth, rate: 48000, bits: depth)
+            t.l = a.l; t.r = a.r
+            r.normalize(t)
+            let u = Keep.root.appendingPathComponent("d\(depth).wav")
+            try? Recorder.writeWAV(t, to: u)
+            let s = samples(u), pk = s.reduce(0) { max($0, abs($1)) }
+            let allow: Float = depth == 16 ? 2.5 / 32768 : (depth == 24 ? 1.5 / 8388608 : 0)
+            check("\(depth) bit file: peak \(Level.db(pk)) dBFS, not clipped", s.count == t.frames && abs(pk - Level.target) <= allow + 0.0000001)
+            if depth == 32 { check("32 float file holds the very samples", bits(s) == bits(t.l)) }
+        }
+        // the files a take is in, and takes.export
+        r.takes = []; r.barAt = nil
+        let x = r.addTestTake(seconds: 1), y = r.addTestTake(seconds: 1, hz: 220)
+        let fx = Keep.root.appendingPathComponent("x.wav"), fy = Keep.root.appendingPathComponent("y.wav")
+        try? Recorder.writeWAV(x, to: fx); r.noteDiskFile(x, fx)
+        try? Recorder.writeWAV(y, to: fy); r.noteDiskFile(y, fy)
+        let xBytes = bytes(fx), yBytes = bytes(fy)
+        func join(_ name: String) -> (URL, [String: Any]) {
+            let o = Keep.root.appendingPathComponent(name)
+            return (o, Stitch.wav([fx, fy], replacing: r.changedTakes(for: [fx, fy]), to: o, gapMs: 0))
+        }
+        let plain = join("plain.wav")
+        check("door export of unchanged takes uses the files", plain.1["from_app"] == nil && samples(plain.0) == samples(fx) + samples(fy))
+        let key = r.exportKey
+        r.normalize(x)
+        let norm = join("norm.wav"), s = samples(norm.0)
+        let half = Array(s.prefix(x.frames))
+        check("door export after NORMALIZE holds the normalised take", (norm.1["from_app"] as? [String]) == [fx.path] && half.count == x.frames && abs(Level.db(half.reduce(0) { max($0, abs($1)) }) + 1) < 0.001 && Array(s.suffix(y.frames)) == samples(fy))
+        check("the files on the disk were not touched", bytes(fx) == xBytes && bytes(fy) == yBytes && r.exportKey != key)
+        let win = Keep.root.appendingPathComponent("window.wav")
+        try? r.writeExport(to: win)
+        check("the window's export holds what the takes hold now", samples(win) == s)
+        let drag = r.dragFile()
+        check("the dragged file too", drag.map { samples($0) == s } ?? false)
+        r.undoNormalize(x)
+        let back = join("back.wav")
+        check("after undo the export is the original again", back.1["from_app"] == nil && bytes(back.0) == bytes(plain.0))
+        r.normalize(x)
+        try? Data(yBytes).write(to: fx)                                     // someone else rewrote the file
+        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 60)], ofItemAtPath: fx.path)
+        check("a file changed by someone else is used as it is", r.changedTakes(for: [fx, fy]).isEmpty)
+        let nl = bits(x.l)
+        r.remove(x); Keep.queue.sync {}
+        let kept = ((try? FileManager.default.contentsOfDirectory(atPath: Keep.root.appendingPathComponent("Removed takes").path)) ?? []).sorted()
+        check("removing a normalised take keeps both sounds: \(kept)", kept.count == 2 && kept.contains { $0.hasSuffix("(original).wav") })
+        r.undoRemove(); r.undoNormalize(x)
+        check("and both undos give the original back", r.takes.first?.id == x.id && bits(x.l) != nl && Level.samplePeak(x.l, x.r) < Level.target)
     }
 }

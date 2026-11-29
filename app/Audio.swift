@@ -288,6 +288,12 @@ final class Take: Identifiable {
     var collapsed = false
     /// v5: where SAVE last wrote it
     var savedTo: URL?
+    /// v27: normalised to -1 dBFS; the samples as they were, for UNDO; its peaks; what happened; the files it is in
+    var normalized = false, savedNormalized = false
+    var original: (l: [Float], r: [Float], peaks: [Float])?
+    var samplePeak: Float?, truePeak: Float?
+    var note: String?
+    var disk: [String: DiskCopy] = [:]
     let made = Date()
     init(id: Int, rate: Double, bits: Int = 24) { self.id = id; self.rate = rate; self.bits = bits }
     var frames: Int { l.count }
@@ -338,6 +344,8 @@ final class Recorder: ObservableObject {
     @Published var removed: [RemovedTake] = []
     /// v26: the line being dragged
     @Published var dragging: String?
+    /// v27: set by the tests: playing moves the state only
+    var muted = false
     /// the take the last stop added (nil: it added none): what the door saves
     private(set) var lastStopped: Take?
     @Published private(set) var current: Take?
@@ -888,16 +896,14 @@ final class Recorder: ObservableObject {
         if let t = takes.first(where: { $0.id == lastID }) ?? takes.last { play(t) }
     }
 
-    /// ⌘-click: jump there, and play from there
-    func jump(_ t: Take, _ fraction: Double) {
-        guard t.frames > 1 else { return }
-        let f = min(max(fraction, 0), 1) * Double(t.frames - 1)
-        t.cursor = f
-        if playingID == t.id { pPos = f } else { play(t) }
-        objectWillChange.send()
-    }
-
     func play(_ t: Take) {
+        if muted {                                   // the tests: what would play, with no device and no sound
+            guard !recording, t.frames > 1 else { return }
+            pause(restart: false)
+            if t.cursor >= Double(t.frames - 2) { t.cursor = 0 }
+            pPos = t.cursor; playingTake = t; playingID = t.id; lastID = t.id
+            return
+        }
         guard !recording, t.frames > 1, let dev = outputs.first(where: { $0.uid == outUID }), dev.id != 0 else { return }
         pause(restart: false)
         if t.cursor >= Double(t.frames - 2) { t.cursor = 0 }
@@ -1174,14 +1180,15 @@ final class Recorder: ObservableObject {
         panel.title = "Save take \(t.id)"
         panel.allowedContentTypes = [.wav]
         let f = DateFormatter(); f.dateFormat = "d.M.yyyy HH.mm"
-        panel.nameFieldStringValue = "Take \(t.id) - \(f.string(from: t.made)).wav"
+        panel.nameFieldStringValue = "Take \(t.id) - \(f.string(from: t.made))\(t.normalized ? " normalized" : "").wav"
         let d = UserDefaults.standard
         panel.directoryURL = URL(fileURLWithPath: d.string(forKey: "saveFolder") ?? (NSHomeDirectory() + "/Music"))
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard resp == .OK, let url = panel.url, let self = self else { return }
             do {
                 try Self.writeWAV(t, to: url)
-                t.savedTo = url
+                t.savedTo = url; t.savedNormalized = t.normalized
+                self.noteDiskFile(t, url)
                 d.set(url.deletingLastPathComponent().path, forKey: "saveFolder")
                 self.error = nil
             } catch { self.error = "take \(t.id) was not saved: \(error.localizedDescription)" }
