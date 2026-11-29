@@ -6,7 +6,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 25
+let VERSION = 26
 let RELEASES = URL(string: "https://github.com/markoboskoauroville/MANTRA_SOUND_RECORDER/releases/latest")!
 
 enum Ink {
@@ -467,10 +467,15 @@ struct TakesPanel: View {
     @ObservedObject var r: Recorder
     var body: some View {
         // v8 (Marko, 31.10.2026): with SAVE on every take, "in memory only · gone when the app quits" was text too many
-        Panel(title: "Takes") {
+        Panel(title: "Takes", right: AnyView(Group {
+            if !r.takes.isEmpty {
+                Text(r.allCollapsed ? "EXPAND ALL" : "COLLAPSE ALL").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(Ink.dim)
+                    .contentShape(Rectangle()).onTapGesture { r.collapseAll() }
+                    .axButton(r.allCollapsed ? "Expand all takes" : "Collapse all takes", id: "collapse-all", value: r.allCollapsed ? "collapsed" : "expanded") { r.collapseAll() }
+            }
+        })) {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(r.takes) { t in TakeRow(r: r, t: t) }
-                if !r.takes.isEmpty { ExportKey(r: r).id("export-row") }
+                TakeList(r: r).id("export-row")
                 if r.remote == nil || r.recording { NextRow(r: r).id("next") }
                 HStack(spacing: 16) {
                     RecordKey(r: r)
@@ -481,7 +486,7 @@ struct TakesPanel: View {
                         } else {
                             Text("take \(r.nextNumber)").font(.system(size: 16, weight: .bold, design: .monospaced)).foregroundStyle(Ink.text)
                         }
-                        Text(r.remote.map { "\($0) records · click a take: play / pause · ⌘-click: jump · Space: the last" } ?? "R record · click a take: play / pause · ⌘-click: jump · Space: the last · A: auto gain")
+                        Text(r.remote.map { "\($0) records · click a take: play / pause · ⌘-click: jump · Space: the last" } ?? "R record · click a take: play / pause · ⌘-click: jump · drag a line: reorder · Space: the last · A: auto gain")
                             .font(.system(size: 10, design: .monospaced)).foregroundStyle(Ink.dim)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -489,35 +494,6 @@ struct TakesPanel: View {
                 }
             }
             .padding(.horizontal, 14).padding(.bottom, 14)
-        }
-    }
-}
-
-/// a take: its number and time above, its waveform; the waveform is the play key
-struct TakeRow: View {
-    @ObservedObject var r: Recorder
-    let t: Take
-    var body: some View {
-        let on = r.playingID == t.id
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("\(t.id)").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(on ? Ink.green : Ink.text)
-                if on { Image(systemName: "play.fill").font(.system(size: 9)).foregroundStyle(Ink.green) }
-                Spacer()
-                Text("\(clock(t.position)) / \(clock(t.seconds))").font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.dim)
-            }
-            GeometryReader { g in
-                Wave(peaks: t.peaks, span: t.peaks.count, played: t.frames > 0 ? t.cursor / Double(t.frames) : 0,
-                     ink: on ? Ink.green : Ink.green.opacity(0.55), rest: Ink.grey, head: on || t.cursor > 0, lit: on)
-                    .contentShape(Rectangle())
-                    .axButton("Take \(t.id)", id: "take\(t.id)", value: "\(on ? "playing" : "paused") \(clock(t.position)) of \(clock(t.seconds))") { r.toggle(t) }
-                    .gesture(DragGesture(minimumDistance: 0).onEnded { v in
-                        if NSEvent.modifierFlags.contains(.command) { r.jump(t, Double(v.location.x / max(1, g.size.width))) }
-                        else { r.toggle(t) }
-                    })
-                    .overlay(alignment: .topTrailing) { SaveKey(r: r, t: t).padding(6) }
-            }
-            .frame(height: 74)
         }
     }
 }
@@ -713,7 +689,10 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }   // v20: the window X quits
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows flag: Bool) -> Bool { true }
-    func applicationWillTerminate(_ n: Notification) { Updater.shared.installOnQuit(); REC.forget() }
+    func applicationWillTerminate(_ n: Notification) {
+        Keep.queue.sync {}                                         // v26: a removed take still being written is finished first
+        Updater.shared.installOnQuit(); REC.forget()
+    }
 }
 
 struct RecorderApp: App {
@@ -732,9 +711,14 @@ struct RecorderApp: App {
 enum Main {
     static func main() {
         let a = CommandLine.arguments
+        if let i = a.firstIndex(of: "--list-test"), i + 1 < a.count {
+            // v26: the takes list on generated takes, files only in the folder given; no sound, no window
+            exit(ListTest.run(URL(fileURLWithPath: a[i + 1])) ? 0 : 1)
+        }
         if let i = a.firstIndex(of: "--shot"), i + 1 < a.count {
             // the window drawn off screen into a PNG, never shown (screenshots-without-his-screen):
             // --shot <png> [width] [height]
+            // v26: --collapsed (all folded), --mixed (one folded, the bar after two takes), --remote
             let w = i + 2 < a.count ? Double(a[i + 2]) ?? 720 : 720, h = i + 3 < a.count ? Double(a[i + 3]) ?? 540 : 540
             exit(shot(a[i + 1], w, h) ? 0 : 1)
         }
@@ -825,6 +809,9 @@ enum Main {
         r.addTestTake(seconds: 6)
         r.addTestTake(seconds: 4.5, hz: 330, shape: 2.6)
         r.addTestTake(seconds: 7, hz: 520, shape: 1.1)
+        if CommandLine.arguments.contains("--collapsed") { r.collapseAll() }
+        if CommandLine.arguments.contains("--mixed") { r.takes[0].collapsed = true; r.barAt = 2 }
+        if CommandLine.arguments.contains("--remote") { r.remote = "Teleprompter" }
         r.pose(playing: 2, at: 0.42, inDB: (-21, -24), outDB: (-13, -15), gain: .adjusting, boost: 2.51)
         let v = NSHostingView(rootView: Root(r: r))
         v.frame = NSRect(x: 0, y: 0, width: w, height: h)

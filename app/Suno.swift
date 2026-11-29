@@ -150,7 +150,7 @@ final class SunoSession: ObservableObject {
         }
         Thread.sleep(forTimeInterval: 0.8)
         var take: Take?
-        DispatchQueue.main.sync { r.stopRecording(); take = r.takes.last }
+        DispatchQueue.main.sync { r.stopRecording(); take = r.lastStopped }
         running = false
         _ = Firefox.eval(Firefox.pauseJS)
         return finish(take)
@@ -224,7 +224,7 @@ extension SunoSession {
         Thread.sleep(forTimeInterval: 0.3)
         _ = Firefox.eval(Firefox.pauseJS)
         var take: Take?
-        DispatchQueue.main.sync { if r.recording { r.stopRecording(); take = r.takes.last } }
+        DispatchQueue.main.sync { if r.recording { r.stopRecording(); take = r.lastStopped } }
         running = false
         if cancel && failure == nil { failure = "stopped by hand" }
         return finish(take)
@@ -240,7 +240,7 @@ extension SunoSession {
         let start = Date()
         while !cancel && (seconds == nil || Date().timeIntervalSince(start) < seconds!) { Thread.sleep(forTimeInterval: 0.2) }
         var take: Take?
-        DispatchQueue.main.sync { r.stopRecording(); take = r.takes.last }
+        DispatchQueue.main.sync { r.stopRecording(); take = r.lastStopped }
         return take
     }
 
@@ -248,8 +248,8 @@ extension SunoSession {
     /// device PatchWork plays into); the input chosen before is chosen again afterwards, so his setting stays his
     /// (v24: in remote mode the controller's device stays in the Input menu; his own comes back when remote mode ends)
     func recordInput(device: String, seconds: Double?) -> Take? {
-        var before = "", found = false, count = 0
-        DispatchQueue.main.sync { before = r.inUID; count = r.takes.count; found = r.chooseInput(named: device) }
+        var before = "", found = false
+        DispatchQueue.main.sync { before = r.inUID; found = r.chooseInput(named: device) }
         guard found else { failure = "no input device named \(device)"; return nil }
         var waited = 0.0
         while !(DispatchQueue.main.sync { r.canRecord }) && waited < 10 { Thread.sleep(forTimeInterval: 0.2); waited += 0.2 }
@@ -265,7 +265,7 @@ extension SunoSession {
         var take: Take?
         DispatchQueue.main.sync {
             r.stopRecording()
-            take = r.takes.count > count ? r.takes.last : nil
+            take = r.lastStopped
             if !before.isEmpty && r.remote == nil { r.chooseInput(before) }
         }
         return take

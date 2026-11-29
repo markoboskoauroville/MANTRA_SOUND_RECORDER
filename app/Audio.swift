@@ -284,6 +284,8 @@ final class Take: Identifiable {
     var l: [Float] = [], r: [Float] = []
     var peaks: [Float] = []
     var cursor: Double = 0
+    /// v26: folded to one line in the list
+    var collapsed = false
     /// v5: where SAVE last wrote it
     var savedTo: URL?
     let made = Date()
@@ -315,7 +317,8 @@ final class Recorder: ObservableObject {
     var remoteActivity: NSObjectProtocol?
     /// v24: where EXPORT last wrote, and how many takes it held
     @Published var exportedTo: URL?
-    @Published var exportedCount = 0
+    @Published var exportedKey = ""
+    var dragged: (key: String, url: URL)?
     func setAppChoice(_ b: String) { appChoice = b }
     static let appEntryUID = "appaudio"
     @Published var outputs: [Device] = []
@@ -328,11 +331,19 @@ final class Recorder: ObservableObject {
     static let block = 256
 
     /// the takes of this session, oldest first; the one being recorded is `current` until it stops
-    @Published private(set) var takes: [Take] = []
+    @Published var takes: [Take] = []
+    /// v26: how many takes stand above the export bar; nil = the bar is at the bottom (all, new ones too)
+    @Published var barAt: Int?
+    /// v26: the takes removed by their X, for Undo (each is also written to "Removed takes")
+    @Published var removed: [RemovedTake] = []
+    /// v26: the line being dragged
+    @Published var dragging: String?
+    /// the take the last stop added (nil: it added none): what the door saves
+    private(set) var lastStopped: Take?
     @Published private(set) var current: Take?
     @Published private(set) var playingID: Int?
     /// Space plays this one: the last played, or the newest
-    private(set) var lastID: Int?
+    var lastID: Int?
     private var nextID = 1
     var nextNumber: Int { nextID }
     private var blockMax: Float = 0, blockN = 0
@@ -441,7 +452,7 @@ final class Recorder: ObservableObject {
     static let gainTarget: Float = -12           // the loudest peak, dBFS: where the meter turns from green to amber
     private var gStart = Date(), gPeak: Float = -90, gRound = 0, gListenStart = Date()
 
-    private let live: Bool
+    let live: Bool
     private var timer: Timer?
     private var deviceListener: AudioObjectPropertyListenerBlock?
 
@@ -817,7 +828,10 @@ final class Recorder: ObservableObject {
     }
 
     /// a take that did not finish is deleted from the session, never kept
-    func discard(_ t: Take) { takes.removeAll { $0.id == t.id }; if let u = t.savedTo { try? FileManager.default.removeItem(at: u) } }
+    func discard(_ t: Take) {
+        if let i = takes.firstIndex(where: { $0.id == t.id }), let b = barAt, i < b { barAt = b - 1 }
+        takes.removeAll { $0.id == t.id }; if let u = t.savedTo { try? FileManager.default.removeItem(at: u) }
+    }
 
     func record(preroll: Double = 0) {
         guard !recording else { return }
@@ -829,6 +843,8 @@ final class Recorder: ObservableObject {
         t.mono = recMono
         t.l.reserveCapacity(Int(inRate) * 60); t.r.reserveCapacity(Int(inRate) * 60)
         current = t
+        lastStopped = nil
+        t.collapsed = live && UserDefaults.standard.bool(forKey: "takesCollapsed")
         blockMax = 0; blockN = 0
         readPos = max(0, ring.fill() - Int64(preroll * inRate))
         recording = true
@@ -843,7 +859,7 @@ final class Recorder: ObservableObject {
         recording = false
         RecordingFlag.set(false)
         current = nil
-        if t.frames > 1 { takes.append(t); lastID = t.id; nextID += 1 }
+        if t.frames > 1 { takes.append(t); lastID = t.id; nextID += 1; lastStopped = t }
     }
 
     /// what the input wrote since the last tick, into the take and its waveform
@@ -1305,6 +1321,7 @@ final class Recorder: ObservableObject {
         recording = false
         current = nil
         takes = []
+        removed = []; barAt = nil
     }
 
     // ---------------------------------------------------------------- tests

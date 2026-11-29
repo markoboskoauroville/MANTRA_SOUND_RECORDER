@@ -97,30 +97,50 @@ enum Stitch {
 }
 
 extension Recorder {
-    /// the window's EXPORT: every take in order, one WAV, written the way SAVE writes one take
-    func exportAll() {
-        guard !recording, let first = takes.first else { return }
-        let list = takes
+    /// what the export bar says of the takes above it; nil = they can be joined
+    var exportRefusal: String? {
+        let list = toExport
+        guard let first = list.first else { return "nothing stands above the export bar" }
         if let other = list.first(where: { $0.rate != first.rate || $0.bits != first.bits || $0.mono != first.mono }) {
             func what(_ t: Take) -> String { "\(rateLabel(t.rate)), \(t.bits) bit, \(t.mono ? "mono" : "stereo")" }
-            error = "Not exported: take \(first.id) is \(what(first)), take \(other.id) is \(what(other)). Nothing is resampled; SAVE them one by one."
-            return
+            return "take \(first.id) is \(what(first)), take \(other.id) is \(what(other)). Nothing is resampled; move one under the bar, or SAVE them one by one."
         }
+        return nil
+    }
+    var exportSeconds: Double { toExport.reduce(0) { $0 + $1.seconds } }
+    /// "Takes 1, 3, 2"
+    private var exportName: String {
+        let ids = toExport.map { String($0.id) }
+        return ids.count > 8 ? "\(ids.count) takes" : (ids.count == 1 ? "Take " : "Takes ") + ids.joined(separator: ", ")
+    }
+
+    /// the takes above the bar, in the shown order, as one take: written the way SAVE writes one
+    func writeExport(to url: URL) throws {
+        let list = toExport
+        guard let first = list.first else { return }
+        let all = Take(id: 0, rate: first.rate, bits: first.bits)
+        all.mono = first.mono
+        all.l = list.flatMap { $0.l }; all.r = list.flatMap { $0.r }
+        try Self.writeWAV(all, to: url)
+    }
+
+    /// the click on EXPORT: asks where
+    func exportAll() {
+        guard !recording, !takes.isEmpty else { return }
+        if let why = exportRefusal { error = "Not exported: " + why; return }
+        let key = exportKey, count = barCount
         let panel = NSSavePanel()
-        panel.title = "Export all \(list.count) takes as one file"
+        panel.title = "Export \(count) take\(count == 1 ? "" : "s") as one file"
         panel.allowedContentTypes = [.wav]
-        let f = DateFormatter(); f.dateFormat = "d.M.yyyy HH.mm"
-        panel.nameFieldStringValue = "Takes \(first.id)-\(list[list.count - 1].id) - \(f.string(from: Date())).wav"
+        panel.nameFieldStringValue = "\(exportName) - \(Keep.stamp(Date())).wav"
         let d = UserDefaults.standard
         panel.directoryURL = URL(fileURLWithPath: d.string(forKey: "saveFolder") ?? (NSHomeDirectory() + "/Music"))
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard resp == .OK, let url = panel.url, let self = self else { return }       // an existing name: the panel asks first
-            let all = Take(id: 0, rate: first.rate, bits: first.bits)
-            all.mono = first.mono
-            all.l = list.flatMap { $0.l }; all.r = list.flatMap { $0.r }
+            guard key == self.exportKey else { self.error = "Not exported: the list changed while the panel was open."; return }
             do {
-                try Self.writeWAV(all, to: url)
-                self.exportedTo = url; self.exportedCount = list.count
+                try self.writeExport(to: url)
+                self.exportedTo = url; self.exportedKey = key
                 d.set(url.deletingLastPathComponent().path, forKey: "saveFolder")
                 self.error = nil
             } catch { self.error = "the takes were not exported: \(error.localizedDescription)" }
@@ -128,24 +148,91 @@ extension Recorder {
         if let w = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) { panel.beginSheetModal(for: w, completionHandler: done) }
         else { done(panel.runModal()) }
     }
+
+    /// which takes, in which order, would be exported now
+    var exportKey: String { toExport.map { "\($0.id):\($0.frames)" }.joined(separator: ",") }
+
+    /// the file the dragged icon carries: written into "Exports" (it stays there: an app may only keep its path), the same
+    /// one again while the takes above the bar have not changed
+    func dragFile() -> URL? {
+        guard !recording, !takes.isEmpty else { return nil }
+        if let why = exportRefusal { error = "Not exported: " + why; return nil }
+        if let d = dragged, d.key == exportKey, FileManager.default.fileExists(atPath: d.url.path) { return d.url }
+        let url = Keep.free("Exports", "\(exportName) - \(Keep.stamp(Date()))")
+        do { try writeExport(to: url) }
+        catch { self.error = "the takes were not exported: \(error.localizedDescription)"; return nil }
+        dragged = (exportKey, url)
+        return url
+    }
 }
 
-/// EXPORT at the end of the takes list
-struct ExportKey: View {
+/// the export bar, a line of the list: it takes everything above it. Drag it up or down; click EXPORT to save; drag its
+/// file icon out to Finder or another app.
+struct ExportBar: View {
     @ObservedObject var r: Recorder
+    let drag: LineDrag
     var body: some View {
-        let done = r.exportedTo != nil && r.exportedCount == r.takes.count
-        HStack {
-            Spacer()
+        let n = r.barCount
+        let ok = r.exportRefusal == nil && !r.recording
+        let done = r.exportedTo != nil && r.exportedKey == r.exportKey
+        let info = n == 0 ? "nothing above" : "\(n) take\(n == 1 ? "" : "s") above · \(clock(r.exportSeconds))"
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Grip(id: "grip-export", label: "Move the export bar", drag: drag)
+                Text(info).font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.text)
+                    .accessibilityIdentifier("export-info")
+                Spacer()
+            }
+            .frame(height: 28).contentShape(Rectangle())
+            .gesture(drag.gesture)
+            DragOut(enabled: ok) { r.dragFile() }
+                .frame(width: 28, height: 28)
+                .accessibilityIdentifier("export-drag")
+                .help("Drag this file out to Finder or another app: the takes above, joined")
             Text(done ? "EXPORTED" : "EXPORT")
                 .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(r.recording ? Ink.dim : (done ? Ink.green : Ink.text))
+                .foregroundStyle(!ok ? Ink.dim : (done ? Ink.green : Ink.text))
                 .padding(.horizontal, 14).padding(.vertical, 6)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Ink.tile))
                 .contentShape(Rectangle())
                 .onTapGesture { r.exportAll() }
-                .axButton("Export all takes", id: "export", value: done ? r.exportedTo?.lastPathComponent : nil) { r.exportAll() }
-                .help(done ? "Exported as " + (r.exportedTo?.path ?? "") : "All takes in order, joined into one WAV file")
+                .axButton("Export \(info)", id: "export", value: done ? r.exportedTo?.lastPathComponent : info) { r.exportAll() }
+                .help(done ? "Exported as " + (r.exportedTo?.path ?? "") : "The takes above, in this order, joined into one WAV file")
         }
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Ink.rowGreen.opacity(0.45)))
+    }
+}
+
+/// a file icon that is dragged out of the window as a real file (AppKit's own drag, which Finder and other apps take)
+struct DragOut: NSViewRepresentable {
+    let enabled: Bool
+    let file: () -> URL?
+    func makeNSView(context: Context) -> DragOutView { DragOutView() }
+    func updateNSView(_ v: DragOutView, context: Context) { v.file = file; v.alphaValue = enabled ? 1 : 0.35 }
+}
+
+final class DragOutView: NSView, NSDraggingSource {
+    var file: (() -> URL?)?
+    private var down: NSEvent?
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        let c = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular).applying(.init(paletteColors: [.white]))
+        guard let i = NSImage(systemSymbolName: "doc.badge.arrow.up", accessibilityDescription: "Drag the exported file")?.withSymbolConfiguration(c) else { return }
+        i.draw(in: NSRect(x: (bounds.width - i.size.width) / 2, y: (bounds.height - i.size.height) / 2, width: i.size.width, height: i.size.height))
+    }
+    override func mouseDown(with event: NSEvent) { down = event }
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = down, hypot(event.locationInWindow.x - start.locationInWindow.x, event.locationInWindow.y - start.locationInWindow.y) > 4 else { return }
+        down = nil
+        guard let url = file?() else { return }
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        let p = convert(event.locationInWindow, from: nil)
+        item.setDraggingFrame(NSRect(x: p.x - 16, y: p.y - 16, width: 32, height: 32), contents: NSWorkspace.shared.icon(forFile: url.path))
+        beginDraggingSession(with: [item], event: start, source: self)
+    }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? .copy : []                     // a copy: the file in Exports is never moved away
     }
 }
